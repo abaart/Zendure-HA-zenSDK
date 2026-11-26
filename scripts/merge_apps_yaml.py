@@ -37,11 +37,18 @@ def read_block(path: Path, section: str) -> list[str]:
     return block
 
 
-def merge(remote_path: Path, source_path: Path, output_path: Path, section: str) -> None:
+def merge(
+    remote_path: Path, source_path: Path, output_path: Path, section: str,
+    *, keep_existing: bool = False,
+) -> None:
     source_block = read_block(source_path, section)
     remote_text = remote_path.read_text(encoding="utf-8") if remote_path.exists() else ""
     remote_lines = remote_text.splitlines(keepends=True)
     bounds = block_bounds(remote_lines, section)
+
+    if keep_existing and bounds is not None:
+        output_path.write_text(remote_text, encoding="utf-8")
+        return
 
     if bounds is None:
         merged_lines = remote_lines[:]
@@ -64,9 +71,10 @@ def main() -> None:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--remote", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--keep-existing", action="store_true")
     args = parser.parse_args()
 
-    merge(args.remote, args.source, args.output, args.section)
+    merge(args.remote, args.source, args.output, args.section, keep_existing=args.keep_existing)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,9 @@ _installeer_fake_appdaemon()
 from kwartieradministratie import (  # noqa: E402
     KWARTIER_SECONDEN,
     KwartierLedger,
+    ZendureKwartieradministratie,
     normaliseer_forecast,
+    waardeer_kwartier,
 )
 
 
@@ -64,6 +66,7 @@ def _maak_recorder(path: Path) -> sqlite3.Connection:
             mean REAL,
             "sum" REAL
         );
+        CREATE TABLE statistics_short_term AS SELECT * FROM statistics WHERE 0;
         """
     )
     return verbinding
@@ -112,7 +115,10 @@ def test_normaliseert_zonneplan_forecast_en_micro_euro_prijs() -> None:
     assert resultaat == [(1787040000, 1787040900, pytest.approx(0.3734772))]
 
 
-def test_settle_quarter_is_idempotent_en_vervangt_correctie(tmp_path: Path) -> None:
+@pytest.mark.parametrize("verkoop", ((), (0.0,), (-0.04,), (0.12,)))
+def test_settle_quarter_is_idempotent_en_vervangt_correctie(
+    tmp_path: Path, verkoop: tuple[float, ...]
+) -> None:
     ledger, recorder_path, ledger_path = _maak_ledger(tmp_path)
     start = 1_787_040_000
     einde = start + KWARTIER_SECONDEN
@@ -129,7 +135,8 @@ def test_settle_quarter_is_idempotent_en_vervangt_correctie(tmp_path: Path) -> N
                 (2, "50.08", einde, einde),
             ],
         )
-    ledger.bewaar_prijzen([(start, einde, 0.25)], source="sensor.kwartierprijs")
+    ledger.bewaar_prijzen([(start, einde, 0.25, *verkoop)], source="sensor.kwartierprijs")
+    verkoopprijs = verkoop[0] if verkoop else 0.25
 
     assert ledger.settle_quarter(start)
     assert ledger.settle_quarter(start)
@@ -140,7 +147,7 @@ def test_settle_quarter_is_idempotent_en_vervangt_correctie(tmp_path: Path) -> N
     assert count == 1
     assert import_kwh == pytest.approx(0.05)
     assert export_kwh == pytest.approx(0.08)
-    assert netto == pytest.approx(0.0075)
+    assert netto == pytest.approx(0.08 * verkoopprijs - 0.05 * 0.25)
 
     with sqlite3.connect(recorder_path) as recorder:
         recorder.execute(
@@ -157,7 +164,7 @@ def test_settle_quarter_is_idempotent_en_vervangt_correctie(tmp_path: Path) -> N
         ).fetchone()
     assert count == 1
     assert import_kwh == pytest.approx(0.06)
-    assert netto == pytest.approx(0.005)
+    assert netto == pytest.approx(0.08 * verkoopprijs - 0.06 * 0.25)
 
 
 def test_backfill_en_timer_tellen_een_compleet_kwartier_niet_opnieuw(tmp_path: Path) -> None:
@@ -196,7 +203,10 @@ def test_backfill_en_timer_tellen_een_compleet_kwartier_niet_opnieuw(tmp_path: P
         assert database.execute("SELECT COUNT(*) FROM zendure_quarters").fetchone()[0] == 1
 
 
-def test_prijscorrectie_herberekent_compleet_kwartier_zonder_recorder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("verkoop", ((), (0.0,), (-0.04,), (0.12,)))
+def test_prijscorrectie_herberekent_compleet_kwartier_zonder_recorder(
+    tmp_path: Path, verkoop: tuple[float, ...]
+) -> None:
     ledger, recorder_path, ledger_path = _maak_ledger(tmp_path)
     start = 1_787_040_000
     einde = start + KWARTIER_SECONDEN
@@ -216,12 +226,13 @@ def test_prijscorrectie_herberekent_compleet_kwartier_zonder_recorder(tmp_path: 
     ledger.bewaar_prijzen([(start, einde, 0.20)], source="forecast")
     assert ledger.settle_quarter(start)
 
-    ledger.bewaar_prijzen([(start, einde, 0.30)], source="gecorrigeerde_forecast")
+    ledger.bewaar_prijzen([(start, einde, 0.30, *verkoop)], source="gecorrigeerde_forecast")
+    verkoopprijs = verkoop[0] if verkoop else 0.30
 
     with sqlite3.connect(ledger_path) as database:
-        prijs, importkosten, exportopbrengst, netto, status = database.execute(
+        prijs, exportprijs, importkosten, exportopbrengst, netto, status = database.execute(
             """
-            SELECT price_eur_kwh, import_cost_eur, export_revenue_eur,
+            SELECT price_eur_kwh, export_price_eur_kwh, import_cost_eur, export_revenue_eur,
                    net_result_eur, status
             FROM zendure_quarters
             WHERE quarter_start = ?
@@ -229,10 +240,141 @@ def test_prijscorrectie_herberekent_compleet_kwartier_zonder_recorder(tmp_path: 
             (start,),
         ).fetchone()
     assert prijs == pytest.approx(0.30)
+    assert exportprijs == (verkoop[0] if verkoop else None)
     assert importkosten == pytest.approx(0.03)
-    assert exportopbrengst == pytest.approx(0.06)
-    assert netto == pytest.approx(0.03)
+    assert exportopbrengst == pytest.approx(0.20 * verkoopprijs)
+    assert netto == pytest.approx(0.20 * verkoopprijs - 0.03)
     assert status == "complete"
+
+
+def test_mega_prijsinname_bewaart_bestaande_prijzen_voor_contractstart(tmp_path: Path) -> None:
+    ledger, _, ledger_path = _maak_ledger(tmp_path)
+    start = 1_787_040_000
+    ledger.bewaar_prijzen([(start, start + 900, 0.27)], source="sensor.oude_prijs")
+    app = ZendureKwartieradministratie()
+    app._ledger = ledger
+    app._price_entity = "sensor.mega_stroom_afnameprijs"
+    app.get_state = lambda *args, **kwargs: {
+        "state": "0.31",
+        "attributes": {
+            "contract_start": "2026-08-18T10:15:00+02:00",
+            "raw_today": [
+                dict(start=start, end=start + 900, buy_price=0.31, sell_price=0.19),
+                dict(start=start + 900, end=start + 1800,
+                     buy_price=0.32, export_price=-0.10, sell_price=0.01),
+                dict(start=start + 1800, end=start + 2700, buy_price=0.33),
+            ],
+            "raw_tomorrow": [
+                dict(start=start + 86400, end=start + 87300, buy_price=0.29, sell_price=0.0),
+            ],
+        },
+    }
+    assert app._lees_en_bewaar_prijzen() == 2
+    with sqlite3.connect(ledger_path) as database:
+        assert database.execute(
+            "SELECT quarter_start, price_eur_kwh, export_price_eur_kwh, price_source "
+            "FROM zendure_quarters ORDER BY quarter_start"
+        ).fetchall() == [
+            (start, 0.27, None, "sensor.oude_prijs"),
+            (start + 900, 0.32, 0.01, app._price_entity),
+            (start + 86400, 0.29, 0.0, app._price_entity),
+        ]
+
+
+def test_bestaande_database_krijgt_exportkolom_zonder_historische_mutatie(tmp_path: Path) -> None:
+    path = tmp_path / "zendure_kwartieren.sqlite"
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE zendure_quarters (
+                quarter_start INTEGER PRIMARY KEY, quarter_end INTEGER NOT NULL,
+                price_eur_kwh REAL, status TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            INSERT INTO zendure_quarters VALUES (0, 900, 0.27, 'complete', 901);
+        """)
+    ledger = KwartierLedger(
+        ledger_db_path=str(path),
+        recorder_db_path=str(tmp_path / "home-assistant_v2.db"),
+        import_entity="sensor.import",
+        export_entity="sensor.export",
+        legacy_price_entity="sensor.oude_prijs",
+    )
+    ledger.initialiseer()
+    ledger.initialiseer()
+    with sqlite3.connect(path) as database:
+        assert database.execute("SELECT * FROM zendure_quarters").fetchall() == [
+            (0, 900, 0.27, "complete", 901, None, None),
+        ]
+
+
+@pytest.mark.parametrize(
+    "afname,ontlading,p1_net,buy,sell,verwacht",
+    [
+        (0, 0.5, 0.1, 0.30, 0.08, (0, 0.15)),
+        (0, 0.5, -0.2, 0.30, 0.08, (0, 0.106)),
+        (0, 0.5, -0.8, 0.30, -0.08, (0, -0.04)),
+        (0.5, 0, 0.2, 0.30, 0.08, (0.084, 0)),
+        (0.5, 0.5, 0.2, 0.30, 0.08, (0, 0)),
+    ],
+)
+def test_waardeer_kwartier_splitst_vermeden_afname_en_netto_teruglevering(
+    afname, ontlading, p1_net, buy, sell, verwacht,
+) -> None:
+    assert waardeer_kwartier(afname, ontlading, buy, sell, p1_net) == pytest.approx(verwacht)
+
+
+def test_p1_backfill_corrigeert_ook_bestaand_kwartier_en_bewaart_verdeling(tmp_path: Path) -> None:
+    ledger, recorder_path, ledger_path = _maak_ledger(tmp_path)
+    start = 1_787_040_000
+    einde = start + KWARTIER_SECONDEN
+    with sqlite3.connect(recorder_path) as recorder:
+        recorder.executemany("INSERT INTO states_meta VALUES (?, ?)", [(3, "sensor.p1_a"), (4, "sensor.p1_t")])
+        recorder.executemany(
+            "INSERT INTO states(metadata_id,state,last_changed_ts,last_updated_ts) VALUES (?,?,?,?)",
+            [(meter, str(waarde), t, t) for meter, begin, eind in (
+                (1, 100, 100), (2, 50, 50.5), (3, 1000, 1000.1), (4, 2000, 2000.3),
+            ) for t, waarde in ((start, begin), (einde, eind))],
+        )
+    bron = "sensor.mega"
+    ledger.bewaar_prijzen([(start, einde, 0.30, 0.08)], source=bron)
+    assert ledger.settle_quarter(start)
+    ledger.p1_afname = ("sensor.p1_a",)
+    ledger.p1_teruglevering = ("sensor.p1_t",)
+    ledger.p1_prijsbron = bron
+    assert ledger.settle_recente_kwartieren(now_ts=einde) == (1, 0)
+    assert ledger.settle_recente_kwartieren(now_ts=einde) == (0, 0)
+    ledger.bewaar_prijzen([(start, einde, 0.40, 0.10)], source=bron)
+    with sqlite3.connect(ledger_path) as database:
+        bron, net, waarde, resultaat = database.execute(
+            "SELECT settlement_source,p1_net_kwh,export_revenue_eur,net_result_eur FROM zendure_quarters"
+        ).fetchone()
+    assert bron == "p1_batterij_kwartier"
+    assert (net, waarde, resultaat) == pytest.approx((-0.2, 0.14, 0.14))
+
+
+def test_p1_backfill_gebruikt_vijfminutenstanden_als_ruwe_tellerstand_ontbreekt(tmp_path: Path) -> None:
+    ledger, recorder_path, ledger_path = _maak_ledger(tmp_path)
+    start = 1_787_040_000
+    einde = start + KWARTIER_SECONDEN
+    with sqlite3.connect(recorder_path) as recorder:
+        meters = [(1, "sensor.import"), (2, "sensor.export"), (3, "sensor.p1_a"), (4, "sensor.p1_t")]
+        recorder.executemany("INSERT INTO statistics_meta VALUES (?, ?)", meters)
+        recorder.executemany(
+            'INSERT INTO statistics_short_term(metadata_id,start_ts,"sum") VALUES (?,?,?)',
+            [(meter, t - 300, waarde) for meter, begin, eind in (
+                (1, 100, 100), (2, 50, 50.5), (3, 1000, 1000.1), (4, 2000, 2000.3),
+            ) for t, waarde in ((start, begin), (einde, eind))],
+        )
+    ledger.p1_afname = ("sensor.p1_a",)
+    ledger.p1_teruglevering = ("sensor.p1_t",)
+    ledger.p1_prijsbron = "sensor.mega"
+    ledger.bewaar_prijzen([(start, einde, 0.30, 0.08)], source=ledger.p1_prijsbron)
+    assert ledger.settle_quarter(start)
+    with sqlite3.connect(ledger_path) as database:
+        bron, net, resultaat = database.execute(
+            "SELECT settlement_source,p1_net_kwh,net_result_eur FROM zendure_quarters"
+        ).fetchone()
+    assert bron == "p1_batterij_statistiek"
+    assert (net, resultaat) == pytest.approx((-0.2, 0.106))
 
 
 def test_legacy_openingssaldo_wordt_eenmalig_berekend(tmp_path: Path) -> None:

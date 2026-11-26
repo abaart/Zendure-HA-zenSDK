@@ -91,9 +91,19 @@ from wattwanneer_forecast import (
     WattWanneerCacheResultaat,
     WattWanneerForecastCache,
 )
+from mega_tarieven import AFNAME as MEGA_AFNAME, EINDE_SALDERING, mega_prijzen
+from kwartieradministratie import waardeer_kwartier
+from strategie_kalender import (
+    behoud_lopend_slot,
+    kalenderdagresultaten,
+    lees_kwartieren,
+    projecteer_energie,
+    tijdstip,
+    volgende_kwartiergrens,
+)
 
 
-GRAFIEK_HISTORIE_UREN = 6.0
+GRAFIEK_HISTORIE_UREN = 8.0
 KWARTIER_SLOT_MINUTEN = 15
 DEFAULT_MINIMALE_SPREAD_CT_PER_KWH = 2.0
 PLANNING_HORIZON_UREN = 72.0
@@ -121,9 +131,16 @@ ADVIES_THERMISCHE_RUST_MAX_C = 0.10
 ADVIES_MAX_KOELBLOK_WARMTE_C = 0.25
 
 
-def bereken_prijs_rte_winst_eur(schema: list[dict]) -> float:
-    """Telt alleen de prijs- en RTE-opbrengst van de gekozen slotacties op."""
-    return sum(float(slot.get("winst_eur") or 0.0) for slot in schema)
+def bereken_prijs_rte_winst_eur(schema: list[dict], vanaf: datetime | None = None) -> float:
+    """Telt kasstromen; de bestaande functienaam blijft beschikbaar voor afnemers."""
+    total = 0.0
+    for slot in schema:
+        fraction = 1.0
+        if vanaf is not None:
+            start, end = tijdstip(slot["start"]), tijdstip(slot["end"])
+            fraction = max(0.0, min(1.0, (end - tijdstip(vanaf)).total_seconds() / (end - start).total_seconds()))
+        total += float(slot.get("winst_eur") or 0.0) * fraction
+    return total
 
 
 def bereken_penalty_totalen_eur(schema: list[dict]) -> dict[str, float]:
@@ -721,6 +738,24 @@ def kalibreer_wattwanneer_prijzen(
     }
 
 
+def valideer_nieuwe_wattwanneer_forecast(records: list[dict], bron_slots: list[dict], nu: datetime) -> None:
+    """Toets de forecast op actualiteit en overlap met de relevante prijsdag."""
+    try:
+        lokaal = nu.astimezone(PLANNING_TIJDZONE)
+        prijsdag = lokaal.date() + timedelta(days=lokaal.hour >= 15)
+        vroegste_datum = lokaal.date() - timedelta(days=lokaal.hour < 15)
+        gemaakt = datetime.strptime(records[0]["generated_at"], "%Y%m%d_%H%M")
+        if gemaakt.date() < vroegste_datum or gemaakt.date() > lokaal.date():
+            raise ValueError("forecast is niet bijgewerkt voor de huidige publicatieronde")
+        relevante_slots = [
+            slot for slot in bron_slots
+            if slot["start"].astimezone(PLANNING_TIJDZONE).date() == prijsdag
+        ]
+        kalibreer_wattwanneer_prijzen(bouw_wattwanneer_slots(records), relevante_slots)
+    except (ValueError, IndexError, KeyError) as exc:
+        raise ValueError(f"nieuwe forecast niet bruikbaar voor prijsbasiskalibratie: {exc}") from exc
+
+
 def haal_grafiek_slots_uit_history_items(
     strategie_items: list[dict],
     nu: datetime,
@@ -838,6 +873,9 @@ class DynamischHandelen(hass.Hass):
         self._initialiseer_advies_sensor()
         self._initialiseer_wattwanneer_status_sensor()
         self.run_hourly(self.bereken_strategie, time(0, 55, 0))
+        self.run_daily(self.bereken_strategie, time(15, 0, 0))
+        self.run_every(self._ververs_dagwinst, volgende_kwartiergrens(datetime.now().astimezone()) + timedelta(seconds=120), 900)
+        self.run_daily(self._ververs_dagwinst, time(0, 0, 5))
         self._startup_bijgewerkt = self.get_state(
             "sensor.dynamisch_handelsstrategie", attribute="bijgewerkt"
         )
@@ -884,6 +922,7 @@ class DynamischHandelen(hass.Hass):
             "input_text.dynamisch_weather_entity",
         ):
             self.listen_state(self._herbereken_op_config, entity)
+        self.listen_state(self._herbereken_op_mega_prijzen, MEGA_AFNAME, attribute="raw_tomorrow")
 
     def _startup_schema_beschikbaar(self) -> bool:
         slots = self.get_state("sensor.dynamisch_handelsstrategie", attribute="slots")
@@ -943,6 +982,10 @@ class DynamischHandelen(hass.Hass):
             level="INFO",
         )
         self.bereken_strategie({"trigger": entity})
+
+    def _herbereken_op_mega_prijzen(self, entity, attribute, old, new, kwargs):
+        if new and self.get_state("input_text.dynamisch_nordpool_sensor") == entity:
+            self.bereken_strategie({"trigger": entity})
 
     def _herbereken_advies_op_knop(self, entity, attribute, old, new, kwargs):
         """Herberekent het strategie-advies na een druk op de HA-knop."""
@@ -1146,7 +1189,8 @@ class DynamischHandelen(hass.Hass):
                     WATTWANNEER_URL,
                 )
             ),
-            "succes_interval_uren": 12,
+            "succes_interval_uren": None,
+            "ophaal_planning": "dagelijks vanaf 15:00 Europe/Amsterdam",
             "fout_retry_interval_uren": 2,
             "planning_horizon_uren": PLANNING_HORIZON_UREN,
             "kalibratie_meetpunten": (
@@ -1487,14 +1531,17 @@ class DynamischHandelen(hass.Hass):
         entity_id: str,
         tijd: datetime | None,
         default: float | None = None,
+        *,
+        op_grens: bool = False,
     ) -> tuple[float | None, str]:
         """Leest de laatst bekende numerieke state op of voor `tijd`."""
         if tijd is None:
             waarde = self._float_state(entity_id)
             return (waarde if waarde is not None else default), "huidig"
 
-        start_time = tijd - timedelta(hours=6)
-        end_time = tijd + timedelta(minutes=1)
+        # HA History includes the state at the requested start, also for idle counters.
+        start_time = tijd if op_grens else tijd - timedelta(hours=6)
+        end_time = tijd + (timedelta(seconds=1) if op_grens else timedelta(minutes=1))
         items = self._haal_history_items(entity_id, start_time=start_time, end_time=end_time)
 
         beste_voor = None
@@ -1527,6 +1574,9 @@ class DynamischHandelen(hass.Hass):
 
         if beste_voor is not None:
             return beste_voor, "history"
+
+        if op_grens:
+            return None, "history_grens_onbeschikbaar"
 
         if eerste_na is not None and eerste_na_tijd is not None:
             if (eerste_na_tijd - tijd).total_seconds() <= 120:
@@ -2064,8 +2114,24 @@ class DynamischHandelen(hass.Hass):
             if is_geannuleerd():
                 raise StrategieBerekeningGeannuleerd()
 
+        def stop_bij_verstreken_grens() -> None:
+            if datetime.now().astimezone(timezone.utc) >= dp_start_tijd - timedelta(seconds=2):
+                self._herberekening_gepland = True
+                self._laatste_herberekening_kwargs = {"trigger": "kwartiergrens_tijdens_berekening"}
+                raise StrategieBerekeningGeannuleerd()
+
+        planning_nu = datetime.now().astimezone()
+        dp_start_tijd = volgende_kwartiergrens(planning_nu)
+        vorige_schemas = {
+            entity: self.get_state(entity, attribute="slots") or []
+            for entity in ("sensor.dynamisch_handelsstrategie", ECONOMISCHE_STRATEGIE_ENTITY, NA_SALDERING_STRATEGIE_ENTITY)
+        }
+        behouden_schemas = {
+            entity: behoud_lopend_slot(schema, planning_nu, dp_start_tijd)
+            for entity, schema in vorige_schemas.items()
+        }
         try:
-            slots = self._haal_prijsslots()
+            slots = self._haal_prijsslots(planning_start=dp_start_tijd)
         except Exception as exc:
             self.log(f"Dynamisch Handelen: fout bij ophalen prijsslots: {exc}", level="ERROR")
             return
@@ -2073,6 +2139,8 @@ class DynamischHandelen(hass.Hass):
 
         if not slots:
             self.log("Dynamisch Handelen: geen prijsslots beschikbaar", level="WARNING")
+            if vorige_schemas["sensor.dynamisch_handelsstrategie"]:
+                return
             lege_penalty_attributen = formatteer_penalty_attributen({})
             self.set_state(
                 "sensor.dynamisch_handelsstrategie",
@@ -2104,8 +2172,7 @@ class DynamischHandelen(hass.Hass):
             return
 
         try:
-            dp_start_tijd = self._bepaal_dp_start_tijd(slots)
-            accu, hw_min_pct, hw_max_pct, accu_bronnen = self._haal_accustatus(dp_start_tijd)
+            accu, hw_min_pct, hw_max_pct, accu_bronnen = self._haal_accustatus()
         except Exception as exc:
             self.log(f"Dynamisch Handelen: fout bij ophalen accustatus: {exc}", level="ERROR")
             return
@@ -2122,11 +2189,45 @@ class DynamischHandelen(hass.Hass):
         warmte_penalty_laden_factor = self._haal_warmte_penalty_laden_factor()
         warmte_penalty_ontladen_factor = self._haal_warmte_penalty_ontladen_factor()
         standby_verbruik_w = self._haal_standby_verbruik_w()
+        for entity, prefix in behouden_schemas.items():
+            if not prefix:
+                # Zonder oud schema blijft de huidige fysieke opdracht gelden tot de grens.
+                current_power = self._float_state("sensor.zendure_2400_ac_vermogen_aansturing") or 0.0
+                action = "laden" if current_power > 0 else "ontladen" if current_power < 0 else "rust"
+                pct = self._float_state("sensor.zendure_2400_ac_laadpercentage") or hw_min_pct
+                start = dp_start_tijd - timedelta(minutes=15)
+                behouden_schemas[entity] = [{
+                    "start": start.astimezone(PLANNING_TIJDZONE).isoformat(),
+                    "end": dp_start_tijd.astimezone(PLANNING_TIJDZONE).isoformat(),
+                    "actie": action, "vermogen_w": abs(current_power),
+                    "verwacht_vermogen_w": abs(current_power), "winst_eur": 0.0,
+                    "soc_voor_pct": pct, "soc_na_pct": pct,
+                    "behouden_tot_kwartiergrens": True, "bron": "actuele_opdracht_bij_opstart",
+                }]
+        behouden = behouden_schemas["sensor.dynamisch_handelsstrategie"][0]
+        actuele_voorraad = accu.huidig_kwh
+        accu.huidig_kwh = projecteer_energie(accu, behouden, planning_nu, dp_start_tijd, standby_verbruik_w)
+        accu_bronnen.update({"tijd": dp_start_tijd.isoformat(), "projectie_vanaf": planning_nu.isoformat(),
+                            "actuele_voorraad_kwh": actuele_voorraad})
         minimum_vermogen_w = self._haal_minimum_vermogen_w()
         # Hele vermogensacties worden door DP gekozen. Water-filling achteraf
         # zou opnieuw te kleine vermogens en gedeeltelijke slots introduceren.
         plateau_spreiding = False
-        thermisch = self._haal_thermische_config(slots, dp_start_tijd)
+        thermisch = self._haal_thermische_config(slots)
+        if thermisch["batterij_temp_start_c"] is not None:
+            uren = max(0.0, (dp_start_tijd - planning_nu.astimezone(timezone.utc)).total_seconds() / 3600)
+            temperatuur = thermisch["batterij_temp_start_c"]
+            omgeving_raw = slots[0].get("buiten_temp_c", thermisch["buiten_temp_huidig_c"])
+            omgeving = temperatuur if omgeving_raw is None else float(omgeving_raw)
+            temperatuur = omgeving + (temperatuur - omgeving) * .5 ** (uren / thermisch["warmte_afkoeling_halveringstijd_h"])
+            vermogen = float(behouden.get("verwacht_vermogen_w", behouden.get("vermogen_w", 0)) or 0) / 1000
+            actie = behouden.get("actie")
+            if actie in ("laden", "ontladen"):
+                intern_kw = vermogen * accu.eta_laad if actie == "laden" else vermogen / accu.eta_ontlaad
+                factor = thermisch["warmte_stijging_laden_c_per_c2h" if actie == "laden" else "warmte_stijging_ontladen_c_per_c2h"]
+                temperatuur += factor * (intern_kw / accu.max_kwh) ** 2 * uren
+            thermisch["batterij_temp_start_c"] = temperatuur
+            thermisch["batterij_temp_bron"] += ":projectie_tot_kwartiergrens"
         stop_als_geannuleerd()
         kwartierprijs_slots = [
             s for s in slots
@@ -2245,7 +2346,7 @@ class DynamischHandelen(hass.Hass):
             strategie_entity_id=NA_SALDERING_STRATEGIE_ENTITY,
         )
         stop_als_geannuleerd()
-        spread_blokkades = self._markeer_spread_blokkades(schema, accu.eta_laad, min_spread)
+        spread_blokkades = self._markeer_spread_blokkades(schema, accu.eta_laad, min_spread, accu.eta_ontlaad)
         stop_als_geannuleerd()
 
         # Vertaal DP-interne SoC% (0–100% van hw-venster) naar echte battery-%
@@ -2273,9 +2374,16 @@ class DynamischHandelen(hass.Hass):
                         )
         stop_als_geannuleerd()
 
-        verwachte_winst = bereken_prijs_rte_winst_eur(schema)
-        economische_verwachte_winst = bereken_prijs_rte_winst_eur(economisch_schema)
-        na_saldering_verwachte_winst = bereken_prijs_rte_winst_eur(na_saldering_schema)
+        # Een berekening die over de grens heen duurt mag het nieuwe lopende kwartier niet wijzigen.
+        stop_bij_verstreken_grens()
+        schema = behouden_schemas["sensor.dynamisch_handelsstrategie"] + schema
+        economisch_schema = behouden_schemas[ECONOMISCHE_STRATEGIE_ENTITY] + economisch_schema
+        na_saldering_schema = behouden_schemas[NA_SALDERING_STRATEGIE_ENTITY] + na_saldering_schema
+
+        nu_kasstroom = datetime.now().astimezone()
+        verwachte_winst = bereken_prijs_rte_winst_eur(schema, nu_kasstroom)
+        economische_verwachte_winst = bereken_prijs_rte_winst_eur(economisch_schema, nu_kasstroom)
+        na_saldering_verwachte_winst = bereken_prijs_rte_winst_eur(na_saldering_schema, nu_kasstroom)
         winstverschil = economische_verwachte_winst - verwachte_winst
         penalty_totalen = bereken_penalty_totalen_eur(schema)
         economische_penalty_totalen = bereken_penalty_totalen_eur(economisch_schema)
@@ -2293,7 +2401,7 @@ class DynamischHandelen(hass.Hass):
         na_saldering_ontlaad_slots = [
             s for s in na_saldering_schema if s["actie"] == "ontladen"
         ]
-        volgende        = next((s for s in schema if s["actie"] != "rust"), None)
+        volgende        = next((s for s in schema if s["actie"] != "rust" and tijdstip(s["start"]) >= dp_start_tijd), None)
         economische_volgende = next(
             (s for s in economisch_schema if s["actie"] != "rust"),
             None,
@@ -2372,13 +2480,14 @@ class DynamischHandelen(hass.Hass):
             f"om {volgende['start'] if volgende else '-'}",
             level="INFO",
         )
+        stop_bij_verstreken_grens()
 
         self.set_state(
             ECONOMISCHE_STRATEGIE_ENTITY,
             state=str(round(economische_verwachte_winst, 3)),
             attributes={
                 "unit_of_measurement": "EUR",
-                "friendly_name": "Economisch Optimale Strategie Verwachte Winst",
+                "friendly_name": "Economische Strategie Verwachte Kasstroom",
                 "icon": "mdi:cash-fast",
                 "device_class": "monetary",
                 "strategie_type": "economisch_optimaal",
@@ -2386,11 +2495,20 @@ class DynamischHandelen(hass.Hass):
                 "penalties_actief": False,
                 "verwachte_winst_berekening": "prijs_en_rte",
                 "verwachte_winst_eur": round(economische_verwachte_winst, 4),
+                "verwachte_kasstroom_eur": round(economische_verwachte_winst, 4),
+                "planning_geldig_vanaf": dp_start_tijd.isoformat(),
                 "gekozen_verwachte_winst_eur": round(verwachte_winst, 4),
                 "winstverschil_eur": round(winstverschil, 4),
                 **formatteer_penalty_attributen(economische_penalty_totalen),
                 "gekozen_strategie_entity": "sensor.dynamisch_handelsstrategie",
                 "slots": economisch_schema,
+                "slots_grafiek": bouw_grafiek_slots(
+                    self.get_state(ECONOMISCHE_STRATEGIE_ENTITY, attribute="slots_grafiek")
+                    or self.get_state(ECONOMISCHE_STRATEGIE_ENTITY, attribute="slots") or [],
+                    economisch_schema,
+                    nu_publicatie,
+                ),
+                "grafiek_historie_uren": GRAFIEK_HISTORIE_UREN,
                 "strategie_einde": strategie_einde,
                 "prijs_bron": prijs_bron,
                 "planning_resolutie": "volledige horizon kwartierprijzen",
@@ -2423,12 +2541,14 @@ class DynamischHandelen(hass.Hass):
             },
         )
 
+        mega_na_saldering = slots[0].get("mega_na_saldering")
+        energiebelasting_na = mega_na_saldering["belasting"] if mega_na_saldering else 0.09161
         self.set_state(
             NA_SALDERING_STRATEGIE_ENTITY,
             state=str(round(na_saldering_verwachte_winst, 3)),
             attributes={
                 "unit_of_measurement": "EUR",
-                "friendly_name": "Strategie Na Salderingsregeling Verwachte Winst",
+                "friendly_name": "Strategie Na Saldering Verwachte Kasstroom",
                 "icon": "mdi:cash-minus",
                 "device_class": "monetary",
                 "strategie_type": "na_salderingsregeling",
@@ -2437,21 +2557,26 @@ class DynamischHandelen(hass.Hass):
                 "penalties_actief": False,
                 "verwachte_winst_berekening": "prijs_rte_en_energiebelasting",
                 "verwachte_winst_eur": round(na_saldering_verwachte_winst, 4),
-                "energiebelasting_basisjaar": 2026,
-                "energiebelasting_excl_btw_eur_kwh": 0.09161,
-                "energiebelasting_incl_btw_eur_kwh": round(
-                    ENERGIEBELASTING_2026_INCL_BTW_EUR_PER_KWH,
-                    6,
-                ),
-                "energiebelasting_incl_btw_ct_kwh": round(
-                    ENERGIEBELASTING_2026_INCL_BTW_EUR_PER_KWH * 100.0,
-                    3,
-                ),
+                "verwachte_kasstroom_eur": round(na_saldering_verwachte_winst, 4),
+                "planning_geldig_vanaf": dp_start_tijd.isoformat(),
+                "energiebelasting_basisjaar": 2027 if mega_na_saldering else 2026,
+                "energiebelasting_excl_btw_eur_kwh": energiebelasting_na,
+                "energiebelasting_incl_btw_eur_kwh": round(energiebelasting_na * 1.21, 6),
+                "energiebelasting_incl_btw_ct_kwh": round(energiebelasting_na * 121, 3),
                 "aanname": (
+                    "Mega-afname met geraamde energiebelasting 2027, teruglevering zonder saldeertegoed."
+                    if mega_na_saldering else
                     "Bij ontladen is de verkoopprijs 11,085 ct/kWh lager; "
                     "de inkoopprijs blijft gelijk."
                 ),
                 "slots": na_saldering_schema,
+                "slots_grafiek": bouw_grafiek_slots(
+                    self.get_state(NA_SALDERING_STRATEGIE_ENTITY, attribute="slots_grafiek")
+                    or self.get_state(NA_SALDERING_STRATEGIE_ENTITY, attribute="slots") or [],
+                    na_saldering_schema,
+                    nu_publicatie,
+                ),
+                "grafiek_historie_uren": GRAFIEK_HISTORIE_UREN,
                 "strategie_einde": strategie_einde,
                 "prijs_bron": prijs_bron,
                 "planning_resolutie": "volledige horizon met aparte inkoop- en verkoopprijs",
@@ -2482,7 +2607,7 @@ class DynamischHandelen(hass.Hass):
             state=str(round(verwachte_winst, 3)),
             attributes={
                 "unit_of_measurement": "EUR",
-                "friendly_name":       "Gekozen Strategie Verwachte Winst",
+                "friendly_name":       "Gekozen Strategie Verwachte Kasstroom",
                 "icon":                "mdi:cash-plus",
                 "device_class":        "monetary",
                 "strategie_type":       "gekozen_met_penalties",
@@ -2490,6 +2615,9 @@ class DynamischHandelen(hass.Hass):
                 "penalties_actief":     True,
                 "verwachte_winst_berekening": "prijs_en_rte",
                 "verwachte_winst_eur": round(verwachte_winst, 4),
+                "verwachte_kasstroom_eur": round(verwachte_winst, 4),
+                "planning_geldig_vanaf": dp_start_tijd.isoformat(),
+                "lopend_kwartier_behouden": True,
                 "economische_verwachte_winst_eur": round(
                     economische_verwachte_winst,
                     4,
@@ -2570,6 +2698,9 @@ class DynamischHandelen(hass.Hass):
                 "dp_start":            dp_start_tijd.isoformat() if dp_start_tijd else None,
                 "accu_bronnen":        accu_bronnen,
                 "eta":                 round(accu.eta_laad,   3),
+                "eta_laad":            round(accu.eta_laad, 6),
+                "eta_ontlaad":         round(accu.eta_ontlaad, 6),
+                "omzettingsrendement_pct": round(accu.eta_laad * accu.eta_ontlaad * 100, 3),
                 "min_spread_ct":       min_spread,
                 "warmte_penalty_laden_factor": warmte_penalty_laden_factor,
                 "warmte_penalty_ontladen_factor": warmte_penalty_ontladen_factor,
@@ -2601,6 +2732,125 @@ class DynamischHandelen(hass.Hass):
                 "bijgewerkt":          nu_publicatie.isoformat(),
             },
         )
+
+        self._ververs_dagwinst({"schema": schema, "eta_ontlaad": accu.eta_ontlaad})
+
+    def _ververs_dagwinst(self, kwargs=None):
+        """Publiceer vandaag (met metingen) en morgen (planning) als kalenderdagen."""
+        nu = datetime.now().astimezone(PLANNING_TIJDZONE)
+        entities = ("sensor.dynamisch_winst_vandaag", "sensor.dynamisch_winst_morgen")
+        try:
+            supplied = kwargs or {}
+            schema = supplied.get("schema") or self.get_state("sensor.dynamisch_handelsstrategie", attribute="slots") or []
+            if not schema:
+                raise ValueError("De planning is nog niet beschikbaar")
+            start = nu.replace(hour=0, minute=0, second=0, microsecond=0)
+            args = getattr(self, "args", {})
+            rows = lees_kwartieren(args.get("wattwanneer_cache_db_path", DEFAULT_WATTWANNEER_CACHE_DB_PATH), start, start + timedelta(days=2))
+            soc, bron = self._historische_float_state("sensor.zendure_2400_ac_laadpercentage", start)
+            if soc is None or not bron.startswith("history"):
+                raise ValueError("De gemeten acculading bij het begin van vandaag ontbreekt")
+            capacity = self._float_state("sensor.zendure_2400_ac_totale_capaciteit")
+            if capacity is None or capacity <= 0:
+                raise ValueError("De totale accucapaciteit ontbreekt")
+            eta = supplied.get("eta_ontlaad", self.get_state("sensor.dynamisch_handelsstrategie", attribute="eta_ontlaad"))
+            if eta is None:
+                raise ValueError("Het ontlaadrendement ontbreekt")
+            ledger = self.get_state("sensor.zendure_2400_ac_kwartieradministratie", attribute="all") or {}
+            ledger_attributen = ledger.get("attributes", {})
+            p1_prijsbron = ledger_attributen.get("p1_prijsbron")
+            p1_afname = ledger_attributen.get("p1_afname") or []
+            p1_teruglevering = ledger_attributen.get("p1_teruglevering") or []
+            realized = {"kasstroom_eur": 0.0, "laadkosten_eur": 0.0, "ontlaadwaarde_eur": 0.0}
+            p1_kwartieren = tarief_kwartieren = 0
+            nu_ts = nu.timestamp()
+            for row in rows:
+                a, b = row["quarter_start"], row["quarter_end"]
+                if a >= nu_ts:
+                    break
+                complete = row["status"] == "complete" and b <= nu_ts
+                p1_bewaard = complete and row.get("p1_net_kwh") is not None
+                met_p1 = bool(p1_prijsbron and row.get("price_source") == p1_prijsbron)
+                if complete and (p1_bewaard or not met_p1):
+                    cost, revenue = row["import_cost_eur"], row["export_revenue_eur"]
+                else:
+                    price = row.get("price_eur_kwh")
+                    export_price = row.get("export_price_eur_kwh")
+                    if price is None:
+                        raise ValueError("De leverancierprijs voor een verstreken kwartier ontbreekt")
+                    moment_a = datetime.fromtimestamp(a, timezone.utc)
+                    moment_b = datetime.fromtimestamp(min(b, nu_ts), timezone.utc)
+                    lopend = b > nu_ts
+                    if complete:
+                        laad_kwh, ontlaad_kwh = row["import_kwh"], row["export_kwh"]
+                    else:
+                        laad_kwh, ontlaad_kwh = (
+                            self._gemeten_energiedelta(
+                                f"sensor.zendure_2400_ac_energie_{suffix}", moment_a, moment_b, lopend
+                            )
+                            for suffix in ("import", "export")
+                        )
+                    p1_net_kwh = None
+                    if met_p1:
+                        if not p1_afname or not p1_teruglevering:
+                            raise ValueError("De P1-meters voor de kwartierwaardering ontbreken")
+                        p1_net_kwh = sum(
+                            self._gemeten_energiedelta(entity, moment_a, moment_b, lopend)
+                            for entity in p1_afname
+                        ) - sum(
+                            self._gemeten_energiedelta(entity, moment_a, moment_b, lopend)
+                            for entity in p1_teruglevering
+                        )
+                    cost, revenue = waardeer_kwartier(
+                        laad_kwh, ontlaad_kwh, price,
+                        price if export_price is None else export_price,
+                        p1_net_kwh,
+                    )
+                if p1_bewaard or met_p1:
+                    p1_kwartieren += 1
+                else:
+                    tarief_kwartieren += 1
+                realized["laadkosten_eur"] += cost
+                realized["ontlaadwaarde_eur"] += revenue
+                realized["kasstroom_eur"] += revenue - cost
+            # Detect missing price/ledger rows instead of publishing a plausible incomplete sum.
+            expected = math.ceil((nu_ts - start.timestamp()) / 900)
+            if p1_kwartieren + tarief_kwartieren != expected:
+                raise ValueError("Kwartieradministratie van vandaag is onvolledig")
+            results = kalenderdagresultaten(schema, nu, rows, soc, capacity, float(eta), realized)
+            for entity, result, label in zip(entities, results, ("vandaag", "morgen")):
+                attrs = {
+                    **result, "friendly_name": f"Verwachte winst {label}",
+                    "unit_of_measurement": "EUR", "device_class": "monetary",
+                    "state_class": "measurement", "icon": "mdi:cash-clock",
+                    "status": "indicatief", "soc_begin_bron": bron if label == "vandaag" else "planning",
+                    "gerealiseerde_kwartieren_p1": p1_kwartieren if label == "vandaag" else 0,
+                    "gerealiseerde_kwartieren_batterijtarief": tarief_kwartieren if label == "vandaag" else 0,
+                    "verwachte_waardering": "Geplande laad- en ontlaadenergie tegen afname- en terugleverprijzen",
+                }
+                self.set_state(entity, state=str(round(result["winst_eur"], 4)), attributes=attrs)
+        except Exception as exc:
+            self.log(f"Dynamisch Handelen: kalenderdagwinst niet beschikbaar: {exc}", level="WARNING")
+            for entity, label in zip(entities, ("vandaag", "morgen")):
+                self.set_state(entity, state="unavailable", attributes={
+                    "friendly_name": f"Verwachte winst {label}", "unit_of_measurement": "EUR",
+                    "device_class": "monetary", "icon": "mdi:cash-clock",
+                    "status": "onvoldoende_data", "reden": str(exc), "bijgewerkt": nu.isoformat(),
+                })
+
+    def _gemeten_energiedelta(self, entity: str, start: datetime, einde: datetime, lopend: bool) -> float:
+        beginstand, bron = self._historische_float_state(entity, start, op_grens=True)
+        if beginstand is None or not bron.startswith("history"):
+            raise ValueError(f"De beginmeterstand van {entity} op de kwartiergrens ontbreekt")
+        if lopend:
+            eindstand = self._float_state(entity)
+        else:
+            eindstand, bron = self._historische_float_state(entity, einde, op_grens=True)
+            if not bron.startswith("history"):
+                raise ValueError(f"De eindmeterstand van {entity} op de kwartiergrens ontbreekt")
+        if eindstand is None or not math.isfinite(eindstand) or not math.isfinite(beginstand) or eindstand < beginstand:
+            raise ValueError(f"Ongeldige energiemeterstand voor {entity}")
+        return eindstand - beginstand
 
     def _bereken_economisch_schema(
         self,
@@ -2654,11 +2904,16 @@ class DynamischHandelen(hass.Hass):
         for slot in slots:
             prijs = float(slot["price"])
             aangepast_slot = dict(slot)
-            aangepast_slot["buy_price"] = float(slot.get("buy_price", prijs))
-            aangepast_slot["sell_price"] = (
-                float(slot.get("sell_price", prijs))
-                - ENERGIEBELASTING_2026_INCL_BTW_EUR_PER_KWH
-            )
+            mega = slot.get("mega_na_saldering")
+            if mega:
+                aangepast_slot.update(price=mega["buy_price"], buy_price=mega["buy_price"],
+                                      sell_price=mega["sell_price"])
+            else:
+                aangepast_slot["buy_price"] = float(slot.get("buy_price", prijs))
+                aangepast_slot["sell_price"] = (
+                    float(slot.get("sell_price", prijs))
+                    - ENERGIEBELASTING_2026_INCL_BTW_EUR_PER_KWH
+                )
             slots_na_saldering.append(aangepast_slot)
 
         return self._bereken_economisch_schema(
@@ -2677,7 +2932,7 @@ class DynamischHandelen(hass.Hass):
         """Geeft de huidige tijd expliciet in Europe/Amsterdam terug."""
         return datetime.now().astimezone(PLANNING_TIJDZONE)
 
-    def _haal_prijsslots(self) -> list[dict]:
+    def _haal_prijsslots(self, planning_start: datetime | None = None) -> list[dict]:
         """
         Bouwt een prijsplanning van exact 72 verstreken uren.
 
@@ -2694,7 +2949,7 @@ class DynamischHandelen(hass.Hass):
         rekenkundig gemiddelde van maximaal de laatste 96 geldige bronkwartieren
         (24 uur prijsdata).
 
-        WattWanneer wordt na succes maximaal eens per 12 uur opgehaald. Na een
+        WattWanneer wordt dagelijks vanaf 15:00 lokale tijd opgehaald. Na een
         mislukte poging volgt maximaal eens per 2 uur een nieuwe poging. Beide
         tijdstippen staan in `/share/zendure_kwartieren.sqlite`, zodat Home
         Assistant- en AppDaemon-herstarts de limieten niet omzeilen.
@@ -2711,6 +2966,7 @@ class DynamischHandelen(hass.Hass):
 
         attr         = self.get_state(bron_entity, attribute="all") or {}
         attributes   = attr.get("attributes", {})
+        mega_voorwaarden = attributes.get("mega_voorwaarden")
         raw_today    = attributes.get("raw_today")    or []
         raw_tomorrow = attributes.get("raw_tomorrow") or []
 
@@ -2723,13 +2979,15 @@ class DynamischHandelen(hass.Hass):
         ):
             for item in reeks:
                 try:
-                    start = datetime.fromisoformat(str(item["start"])).astimezone(
-                        timezone.utc
-                    )
-                    end = datetime.fromisoformat(str(item["end"])).astimezone(
-                        timezone.utc
-                    )
-                    price = float(item["value"])
+                    if mega_voorwaarden and isinstance(item["start"], int):
+                        start = datetime.fromtimestamp(item["start"], timezone.utc)
+                        end = start + timedelta(minutes=KWARTIER_SLOT_MINUTEN)
+                    else:
+                        start = datetime.fromisoformat(str(item["start"])).astimezone(timezone.utc)
+                        end = datetime.fromisoformat(str(item["end"])).astimezone(timezone.utc)
+                    price = float(item.get("spot", item.get("spot_price")) if mega_voorwaarden else item["value"])
+                    if not math.isfinite(price):
+                        continue
                 except (KeyError, ValueError, TypeError) as exc:
                     self.log(
                         f"Dynamisch Handelen: ongeldig prijsslot overgeslagen: {exc}",
@@ -2791,8 +3049,11 @@ class DynamischHandelen(hass.Hass):
 
         forecast_infrastructuur_fout = None
         try:
+            def valideer_nieuwe_forecast(records: list[dict]) -> None:
+                valideer_nieuwe_wattwanneer_forecast(records, bron_slots, nu)
+
             forecast_resultaat = forecast_cache.haal(
-                now_epoch=int(nu.timestamp())
+                now_epoch=int(nu.timestamp()), valideer=valideer_nieuwe_forecast
             )
         except Exception as exc:
             forecast_resultaat = None
@@ -2847,11 +3108,15 @@ class DynamischHandelen(hass.Hass):
             second=0,
             microsecond=0,
         )
+        if planning_start is not None:
+            horizon_start = planning_start.astimezone(timezone.utc)
         horizon_einde = (
             horizon_start.astimezone(timezone.utc)
             + timedelta(hours=PLANNING_HORIZON_UREN)
         ).astimezone(timezone.utc)
         bekende_reeks_einde = max(slot["end"] for slot in bron_slots)
+        tariefgrens = datetime.combine(EINDE_SALDERING, time.min, PLANNING_TIJDZONE)
+        tariefgrens = tariefgrens.astimezone(timezone.utc)
 
         forecast_slots: list[dict] = []
         kalibratie = None
@@ -2983,6 +3248,8 @@ class DynamischHandelen(hass.Hass):
                 volgende_start,
                 horizon_einde,
             )
+            if mega_voorwaarden and cursor < tariefgrens < fallback_einde:
+                fallback_einde = tariefgrens
             duur_h = (
                 fallback_einde.astimezone(timezone.utc)
                 - cursor.astimezone(timezone.utc)
@@ -3012,6 +3279,17 @@ class DynamischHandelen(hass.Hass):
         for slot in slots:
             slot["start"] = slot["start"].astimezone(PLANNING_TIJDZONE)
             slot["end"] = slot["end"].astimezone(PLANNING_TIJDZONE)
+            if mega_voorwaarden:
+                spot = slot["price"]
+                afname, _, waarde = mega_prijzen(spot, slot["start"], mega_voorwaarden)
+                afname_na, teruglevering, _ = mega_prijzen(
+                    spot, slot["start"], mega_voorwaarden, na_saldering=True
+                )
+                slot.update(price=afname, buy_price=afname, sell_price=waarde)
+                slot["mega_na_saldering"] = {
+                    "buy_price": afname_na, "sell_price": teruglevering,
+                    "belasting": mega_voorwaarden["energiebelasting_2027"],
+                }
         return slots
 
     def _bepaal_dp_start_tijd(self, slots: list[dict]) -> datetime | None:
@@ -3034,6 +3312,7 @@ class DynamischHandelen(hass.Hass):
         schema: list[dict],
         eta: float,
         min_spread_ct: float,
+        eta_ontlaad: float | None = None,
     ) -> list[dict]:
         """
         Zet uitleg op rust-slots waar de ruwe spread wel zichtbaar is maar
@@ -3048,17 +3327,17 @@ class DynamischHandelen(hass.Hass):
             return blokkades
 
         spread_helft = min_spread_ct / 2.0
-        eta_kwadraat = eta * eta
+        eta_kwadraat = eta * (eta_ontlaad if eta_ontlaad is not None else eta)
 
         for i, slot in enumerate(schema):
-            prijs_ct = slot.get("prijs_ct")
+            prijs_ct = slot.get("inkoop_prijs_ct", slot.get("prijs_ct"))
             if slot.get("actie") != "rust" or prijs_ct is None:
                 continue
 
             toekomstige_prijzen = [
-                s.get("prijs_ct")
+                verkoop
                 for s in schema[i + 1:]
-                if isinstance(s.get("prijs_ct"), (int, float))
+                if isinstance(verkoop := s.get("verkoop_prijs_ct", s.get("prijs_ct")), (int, float))
             ]
             if not toekomstige_prijzen:
                 continue
@@ -3371,7 +3650,9 @@ class DynamischHandelen(hass.Hass):
             stored_current = beschikbare / η     (verwijder de ontlaadkorting)
             stored_ruimte  = benodigde × η       (verwijder de laadtoeslag)
 
-        RTE: η_laad = η_ontlaad = √(RTE/100). Zie strategie_dp.py voor uitleg.
+        De 24-uurs AC/DC-omzettingsmetingen leveren aparte laad- en
+        ontlaadrendementen. De cumulatieve RTE is uitsluitend een fallback;
+        die verhouding bevat ook rustverlies en voorraadveranderingen.
 
         Geeft ook hw_min_pct en hw_max_pct terug zodat de DP-uitvoer vertaald
         kan worden naar echte battery-SoC% (0–100 % van totale capaciteit).
@@ -3451,15 +3732,28 @@ class DynamischHandelen(hass.Hass):
 
         rte_pct = max(50.0, min(100.0, rte_pct))
         eta     = math.sqrt(rte_pct / 100.0)
+        rendementen = {}
+        for richting in ("import", "export"):
+            waarde, bron = self._historische_float_state(
+                f"sensor.zendure_2400_ac_efficientie_{richting}_24u_gemiddelde", dp_start_tijd
+            )
+            if waarde is not None and math.isfinite(waarde) and 70 <= waarde <= 100:
+                rendementen[richting] = (waarde / 100, f"ac_dc_24u:{bron}")
+            else:
+                rendementen[richting] = (eta, "fallback_cumulatieve_rte")
+        eta_laad, rendement_laden_bron = rendementen["import"]
+        eta_ontlaad, rendement_ontladen_bron = rendementen["export"]
 
-        stored_current = beschikbaar_kwh / eta
-        stored_ruimte  = benodigde_kwh   * eta
+        stored_current = beschikbaar_kwh / eta_ontlaad
+        stored_ruimte  = benodigde_kwh * eta_laad
 
         bronnen = {
             "tijd": dp_start_tijd.isoformat() if dp_start_tijd else None,
             "beschikbare_energie": beschikbaar_bron,
             "benodigde_energie": benodigde_bron,
             "rte_totaal": rte_bron,
+            "rendement_laden": rendement_laden_bron,
+            "rendement_ontladen": rendement_ontladen_bron,
             "max_laad_w": max_laad_bron,
             "max_ontlaad_w": max_ontlaad_bron,
             "hw_min_pct": hw_min_bron,
@@ -3469,8 +3763,8 @@ class DynamischHandelen(hass.Hass):
         return Accustatus(
             huidig_kwh    = stored_current,
             max_kwh       = stored_current + stored_ruimte,
-            eta_laad      = eta,
-            eta_ontlaad   = eta,
+            eta_laad      = eta_laad,
+            eta_ontlaad   = eta_ontlaad,
             max_laad_w    = max_laad_w,
             max_ontlaad_w = max_ontlaad_w,
         ), hw_min_pct, hw_max_pct, bronnen

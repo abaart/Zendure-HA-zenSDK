@@ -454,132 +454,69 @@ template:
         unique_id: dynamisch_nordpool
         icon: mdi:cash
         unit_of_measurement: "€/kWh"
+        availability: >
+          {% set bron = states('input_text.dynamisch_nordpool_sensor') %}
+          {{ bron.startswith('sensor.') and has_value(bron) }}
         state: >-
-          {% set ingevuld = states('input_text.dynamisch_nordpool_sensor') %}
-          {% if ingevuld | lower | regex_match('^sensor\\..+') and states(ingevuld) not in ['unknown', 'unavailable', 'none'] %}
-            {% set nordpool = ingevuld %}
-          {% else %}
-            {% set nordpool = none %}
-          {% endif %}
-
-          {% if nordpool is not none %}
-            {% set use_15_min = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
-            {% if use_15_min %}
-              {% set data = state_attr(nordpool, 'raw_today') or [] %}
-              {% set nowts = as_timestamp(now()) %}
-              {% set current = namespace(val=None) %}
-              {% for p in data %}
-                {% set s = as_timestamp(as_datetime(p.start)) %}
-                {% set e = as_timestamp(as_datetime(p.end)) %}
-                {% if nowts >= s and nowts < e %}
-                  {% set current.val = (p.value) | round(5) %}
-                {% endif %}
-              {% endfor %}
-              {{ current.val if current.val is not none else 'unknown' }}
-            {% else %}
-              {% set raw = state_attr(nordpool, 'raw_today') %}
-              {% set nu = now() %}
-              {% if raw %}
-                {% set current_hour_values = raw 
-                  | selectattr('start', '>=', nu.replace(minute=0, second=0, microsecond=0)) 
-                  | selectattr('start', '<', nu.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)) 
-                  | map(attribute='value') 
-                  | list %}
-                {% if current_hour_values %}
-                  {{ (current_hour_values | sum / current_hour_values | count) | round(5) }}
-                {% else %}
-                  {{ states(nordpool) }}
-                {% endif %}
-              {% else %}
-                {{ states(nordpool) }}
-              {% endif %}
+          {% set bron = states('input_text.dynamisch_nordpool_sensor') %}
+          {% set kwartier = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
+          {% set huidig = as_timestamp(now()) | int %}
+          {% set uur = huidig // 3600 %}
+          {% set ns = namespace(prijzen=[]) %}
+          {% for item in state_attr(bron, 'raw_today') or [] %}
+            {% set start = item.start if item.start is number else as_timestamp(item.start) | int %}
+            {% set einde = start + 900 if item.end is not defined else as_timestamp(item.end) %}
+            {% if (kwartier and start <= huidig < einde)
+                  or (not kwartier and start // 3600 == uur) %}
+              {% set ns.prijzen = ns.prijzen + [item.value] %}
             {% endif %}
-          {% else %}
-            0
-          {% endif %}
+          {% endfor %}
+          {{ (ns.prijzen | sum / ns.prijzen | count) | round(5) if ns.prijzen else states(bron) }}
         attributes:
           raw_today: >-
-            {% set ingevuld = states('input_text.dynamisch_nordpool_sensor') %}
-            {% if ingevuld | lower | regex_match('^sensor\\..+') and states(ingevuld) not in ['unknown', 'unavailable', 'none'] %}
-              {% set nordpool = ingevuld %}
-            {% else %}
-              {% set nordpool = none %}
-            {% endif %}
-
-            {% if nordpool is not none %}
-              {% set use_15_min = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
-              {% set raw = state_attr(nordpool, 'raw_today') %}
-              {% if raw %}
-                [
-                {% if use_15_min %}
-                  {% for item in raw %}
-                    {
-                      "start": "{{ item.start.isoformat() }}",
-                      "end": "{{ item.end.isoformat() }}",
-                      "value": {{ item.value }}
-                    }{% if not loop.last %},{% endif %}
-                  {% endfor %}
-                {% else %}
-                  {% set hourly = raw | groupby('start.hour') %}
-                  {% for hour_group in hourly %}
-                    {% set values = hour_group.list | map(attribute='value') | list %}
-                    {% set hour_start = hour_group.list[0].start.replace(minute=0, second=0, microsecond=0) %}
-                    {% set hour_end = hour_start + timedelta(hours=1) %}
-                    {
-                      "start": "{{ hour_start.isoformat() }}",
-                      "end": "{{ hour_end.isoformat() }}",
-                      "value": {{ (values | sum / values | count) | round(5) }}
-                    }{% if not loop.last %},{% endif %}
-                  {% endfor %}
-                {% endif %}
-                ]
-              {% else %}
-                []
-              {% endif %}
-            {% else %}
-              []
-            {% endif %}
+            {% set bron = states('input_text.dynamisch_nordpool_sensor') %}
+            {% set kwartier = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
+            {% set raw = state_attr(bron, 'raw_today') or [] %}
+            {% set ns = namespace(prijzen=[], resultaat=[]) %}
+            {% for item in raw %}
+              {% set epoch = item.start if item.start is number else as_timestamp(item.start) | int %}
+              {% set einde = epoch + 900 if item.end is not defined else as_timestamp(item.end) %}
+              {% set tijdvak = epoch if kwartier else epoch // 3600 * 3600 %}
+              {% set ns.prijzen = ns.prijzen + [dict(tijdvak=tijdvak, value=item.value,
+                sell_price=item.sell_price | default(item.value), einde=einde)] %}
+            {% endfor %}
+            {% for groep in ns.prijzen | groupby('tijdvak') %}
+              {% set aantal = groep.list | count %}
+              {% set eindtijd = (groep.list | map(attribute='einde') | max) if kwartier else groep.grouper + 3600 %}
+              {% set ns.resultaat = ns.resultaat + [dict(
+                start=(groep.grouper | as_datetime | as_local).isoformat(),
+                end=(eindtijd | as_datetime | as_local).isoformat(),
+                value=(groep.list | map(attribute='value') | sum / aantal) | round(5),
+                sell_price=(groep.list | map(attribute='sell_price') | sum / aantal) | round(5))] %}
+            {% endfor %}
+            {{ ns.resultaat }}
           raw_tomorrow: >-
-            {% set ingevuld = states('input_text.dynamisch_nordpool_sensor') %}
-            {% if ingevuld | lower | regex_match('^sensor\\..+') and states(ingevuld) not in ['unknown', 'unavailable', 'none'] %}
-              {% set nordpool = ingevuld %}
-            {% else %}
-              {% set nordpool = none %}
-            {% endif %}
-
-            {% if nordpool is not none %}
-              {% set use_15_min = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
-              {% set raw = state_attr(nordpool, 'raw_tomorrow') %}
-              {% if raw %}
-                [
-                {% if use_15_min %}
-                  {% for item in raw %}
-                    {
-                      "start": "{{ item.start.isoformat() }}",
-                      "end": "{{ item.end.isoformat() }}",
-                      "value": {{ item.value }}
-                    }{% if not loop.last %},{% endif %}
-                  {% endfor %}
-                {% else %}
-                  {% set hourly = raw | groupby('start.hour') %}
-                  {% for hour_group in hourly %}
-                    {% set values = hour_group.list | map(attribute='value') | list %}
-                    {% set hour_start = hour_group.list[0].start.replace(minute=0, second=0, microsecond=0) %}
-                    {% set hour_end = hour_start + timedelta(hours=1) %}
-                    {
-                      "start": "{{ hour_start.isoformat() }}",
-                      "end": "{{ hour_end.isoformat() }}",
-                      "value": {{ (values | sum / values | count) | round(5) }}
-                    }{% if not loop.last %},{% endif %}
-                  {% endfor %}
-                {% endif %}
-                ]
-              {% else %}
-                []
-              {% endif %}
-            {% else %}
-              []
-            {% endif %}
+            {% set bron = states('input_text.dynamisch_nordpool_sensor') %}
+            {% set kwartier = is_state('input_boolean.dynamisch_15_minuten', 'on') %}
+            {% set raw = state_attr(bron, 'raw_tomorrow') or [] %}
+            {% set ns = namespace(prijzen=[], resultaat=[]) %}
+            {% for item in raw %}
+              {% set epoch = item.start if item.start is number else as_timestamp(item.start) | int %}
+              {% set einde = epoch + 900 if item.end is not defined else as_timestamp(item.end) %}
+              {% set tijdvak = epoch if kwartier else epoch // 3600 * 3600 %}
+              {% set ns.prijzen = ns.prijzen + [dict(tijdvak=tijdvak, value=item.value,
+                sell_price=item.sell_price | default(item.value), einde=einde)] %}
+            {% endfor %}
+            {% for groep in ns.prijzen | groupby('tijdvak') %}
+              {% set aantal = groep.list | count %}
+              {% set eindtijd = (groep.list | map(attribute='einde') | max) if kwartier else groep.grouper + 3600 %}
+              {% set ns.resultaat = ns.resultaat + [dict(
+                start=(groep.grouper | as_datetime | as_local).isoformat(),
+                end=(eindtijd | as_datetime | as_local).isoformat(),
+                value=(groep.list | map(attribute='value') | sum / aantal) | round(5),
+                sell_price=(groep.list | map(attribute='sell_price') | sum / aantal) | round(5))] %}
+            {% endfor %}
+            {{ ns.resultaat }}
           max_tomorrow: >-
             {% set data = state_attr('sensor.dynamisch_nordpool','raw_tomorrow') %}
             {% if data %}
@@ -619,7 +556,7 @@ template:
           {% set duur = uren | selectattr('duur','equalto','ja') | list %}
           {% if goedkoop | count > 0 and duur | count > 0 %}
             {% set avg_goedkoop = goedkoop | map(attribute='value') | sum / goedkoop | count %}
-            {% set avg_duur = duur | map(attribute='value') | sum / duur | count %}
+            {% set avg_duur = duur | map(attribute='sell_price') | sum / duur | count %}
             {{ ((avg_duur - avg_goedkoop) * 100) | round(1) }}
           {% else %}
             0
@@ -654,7 +591,7 @@ template:
             {% set duur = uren | selectattr('duur','equalto','ja') | sort(attribute='start') | list %}
             [
             {% for uur in duur %}
-              "{{ (uur.start | as_datetime).strftime('%H:%M') }} - €{{ '%.4f' | format(uur.value) }}"
+              "{{ (uur.start | as_datetime).strftime('%H:%M') }} - €{{ '%.4f' | format(uur.sell_price | default(uur.value)) }}"
               {% if not loop.last %}, {% endif %}
             {% endfor %}
             ]
@@ -670,7 +607,7 @@ template:
             {% set uren = state_attr('sensor.dynamisch_goedkoopste_periode', 'raw_today') or [] %}
             {% set duur = uren | selectattr('duur','equalto','ja') | list %}
             {% if duur | count > 0 %}
-              €{{ '%.4f' % (duur | map(attribute='value') | sum / duur | count) }}
+              €{{ '%.4f' % (duur | map(attribute='sell_price') | sum / duur | count) }}
             {% else %}
               n.v.t.
             {% endif %}
@@ -770,7 +707,7 @@ template:
           {% set duur = uren | selectattr('duur','equalto','ja') | list %}
           {% if goedkoop | count > 0 and duur | count > 0 %}
             {% set avg_goedkoop = goedkoop | map(attribute='value') | sum / goedkoop | count %}
-            {% set avg_duur = duur | map(attribute='value') | sum / duur | count %}
+            {% set avg_duur = duur | map(attribute='sell_price') | sum / duur | count %}
             {{ ((avg_duur - avg_goedkoop) * 100) | round(1) }}
           {% else %}
             0
@@ -805,7 +742,7 @@ template:
             {% set duur = uren | selectattr('duur','equalto','ja') | sort(attribute='start') | list %}
             [
             {% for uur in duur %}
-              "{{ (uur.start | as_datetime).strftime('%H:%M') }} - €{{ '%.4f' | format(uur.value) }}"
+              "{{ (uur.start | as_datetime).strftime('%H:%M') }} - €{{ '%.4f' | format(uur.sell_price | default(uur.value)) }}"
               {% if not loop.last %}, {% endif %}
             {% endfor %}
             ]
@@ -821,7 +758,7 @@ template:
             {% set uren = state_attr('sensor.dynamisch_goedkoopste_periode', 'raw_tomorrow') or [] %}
             {% set duur = uren | selectattr('duur','equalto','ja') | list %}
             {% if duur | count > 0 %}
-              €{{ '%.4f' % (duur | map(attribute='value') | sum / duur | count) }}
+              €{{ '%.4f' % (duur | map(attribute='sell_price') | sum / duur | count) }}
             {% else %}
               n.v.t.
             {% endif %}
@@ -954,9 +891,9 @@ template:
                 {% endif %}
               {% endfor %}
             {% else %}
-              {% set prijzen_sorted = prijzen | sort(attribute='value') %}
               {% if aantal_duur > 0 %}
-                {% set ns.dure_starttijden = prijzen_sorted[-aantal_duur:] | map(attribute='start') | list %}
+                {% set per_terugleverprijs = prijzen | sort(attribute='sell_price') %}
+                {% set ns.dure_starttijden = per_terugleverprijs[-aantal_duur:] | map(attribute='start') | list %}
               {% else %}
                 {% set ns.dure_starttijden = [] %}
               {% endif %}
@@ -997,7 +934,8 @@ template:
                 {% set prijzen_sorted = prijzen | sort(attribute='value') %}
                 {% set ns.goede_starttijden = prijzen_sorted[:aantal_goedkoop] | map(attribute='start') | list %}
                 {% if aantal_duur > 0 %}
-                  {% set ns.dure_starttijden = prijzen_sorted[-aantal_duur:] | map(attribute='start') | list %}
+                  {% set per_terugleverprijs = prijzen | sort(attribute='sell_price') %}
+                  {% set ns.dure_starttijden = per_terugleverprijs[-aantal_duur:] | map(attribute='start') | list %}
                 {% else %}
                   {% set ns.dure_starttijden = [] %}
                 {% endif %}
@@ -1008,6 +946,7 @@ template:
                   "start": "{{ uur.start }}",
                   "end": "{{ uur.end }}",
                   "value": {{ uur.value }},
+                  "sell_price": {{ uur.sell_price }},
                   "goedkoop": "{{ 'ja' if uur.start in ns.goede_starttijden else 'nee' }}",
                   "duur": "{{ 'ja' if uur.start in ns.dure_starttijden else 'nee' }}"
                 }{% if not loop.last %},{% endif %}
@@ -1125,7 +1064,8 @@ template:
                 {% set prijzen_sorted = prijzen | sort(attribute='value') %}
                 {% set ns.goedkope_starttijden = prijzen_sorted[:aantal_goedkoop] | map(attribute='start') | list %}
                 {% if aantal_duur > 0 %}
-                  {% set ns.dure_starttijden = prijzen_sorted[-aantal_duur:] | map(attribute='start') | list %}
+                  {% set per_terugleverprijs = prijzen | sort(attribute='sell_price') %}
+                  {% set ns.dure_starttijden = per_terugleverprijs[-aantal_duur:] | map(attribute='start') | list %}
                 {% else %}
                   {% set ns.dure_starttijden = [] %}
                 {% endif %}
@@ -1136,6 +1076,7 @@ template:
                   "start": "{{ uur.start }}",
                   "end": "{{ uur.end }}",
                   "value": {{ uur.value }},
+                  "sell_price": {{ uur.sell_price }},
                   "goedkoop": "{{ 'ja' if uur.start in ns.goedkope_starttijden else 'nee' }}",
                   "duur": "{{ 'ja' if uur.start in ns.dure_starttijden else 'nee' }}"
                 }{% if not loop.last %},{% endif %}
@@ -1193,7 +1134,8 @@ template:
                 {% set prijzen_sorted = prijzen | sort(attribute='value') %}
                 {% set ns.goedkope_starttijden = prijzen_sorted[:aantal_goedkoop] | map(attribute='start') | list %}
                 {% if aantal_duur > 0 %}
-                  {% set ns.dure_starttijden = prijzen_sorted[-aantal_duur:] | map(attribute='start') | list %}
+                  {% set per_terugleverprijs = prijzen | sort(attribute='sell_price') %}
+                  {% set ns.dure_starttijden = per_terugleverprijs[-aantal_duur:] | map(attribute='start') | list %}
                 {% else %}
                   {% set ns.dure_starttijden = [] %}
                 {% endif %}
@@ -1204,6 +1146,7 @@ template:
                   "start": "{{ uur.start }}",
                   "end": "{{ uur.end }}",
                   "value": {{ uur.value }},
+                  "sell_price": {{ uur.sell_price }},
                   "goedkoop": "{{ 'ja' if uur.start in ns.goedkope_starttijden else 'nee' }}",
                   "duur": "{{ 'ja' if uur.start in ns.dure_starttijden else 'nee' }}"
                 }{% if not loop.last %},{% endif %}
@@ -1224,12 +1167,12 @@ template:
               [
               {% for uur in prijzen
                 if uur.duur == 'ja'
-                and (uur.start | as_datetime > eerste_goedkoop)
+                and eerste_goedkoop is defined and (uur.start | as_datetime > eerste_goedkoop)
               %}
                 {
                   "start": "{{ uur.start }}",
                   "end": "{{ uur.end }}",
-                  "value": {{ uur.value }},
+                  "value": {{ uur.sell_price }},
                   "goedkoop": "{{ uur.goedkoop }}",
                   "duur": "ja"
                 }{% if not loop.last %},{% endif %}
@@ -1251,12 +1194,12 @@ template:
               [
               {% for uur in prijzen
                 if uur.duur == 'ja'
-                and (uur.start | as_datetime > eerste_goedkoop)
+                and eerste_goedkoop is defined and (uur.start | as_datetime > eerste_goedkoop)
               %}
                 {
                   "start": "{{ uur.start }}",
                   "end": "{{ uur.end }}",
-                  "value": {{ uur.value }},
+                  "value": {{ uur.sell_price }},
                   "goedkoop": "{{ uur.goedkoop }}",
                   "duur": "ja"
                 }{% if not loop.last %},{% endif %}

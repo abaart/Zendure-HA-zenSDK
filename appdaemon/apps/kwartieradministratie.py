@@ -30,6 +30,24 @@ PRIJS_SCHAAL = 10_000_000
 ONGELDIGE_STATEN = {"", "none", "unknown", "unavailable"}
 
 
+def waardeer_kwartier(
+    batterij_afname_kwh: float,
+    batterij_ontlading_kwh: float,
+    afnameprijs: float,
+    terugleverprijs: float,
+    p1_net_kwh: float | None = None,
+) -> tuple[float, float]:
+    """Geef laadkosten en ontlaadwaarde door het kwartier met en zonder batterij te vergelijken."""
+    if p1_net_kwh is None:
+        return batterij_afname_kwh * afnameprijs, batterij_ontlading_kwh * terugleverprijs
+    zonder_batterij = p1_net_kwh - batterij_afname_kwh + batterij_ontlading_kwh
+    extra_afname = max(p1_net_kwh, 0.0) - max(zonder_batterij, 0.0)
+    extra_teruglevering = max(-p1_net_kwh, 0.0) - max(-zonder_batterij, 0.0)
+    kosten = max(extra_afname, 0.0) * afnameprijs + max(-extra_teruglevering, 0.0) * terugleverprijs
+    waarde = max(-extra_afname, 0.0) * afnameprijs + max(extra_teruglevering, 0.0) * terugleverprijs
+    return kosten, waarde
+
+
 def kwartier_start_utc(timestamp: float | int) -> int:
     """Geeft de UTC Unix-timestamp van de kwartiergrens."""
     return int(timestamp) // KWARTIER_SECONDEN * KWARTIER_SECONDEN
@@ -94,20 +112,44 @@ def normaliseer_forecast(forecast: Any) -> list[tuple[int, int, float]]:
     return [resultaat[start] for start in sorted(resultaat)]
 
 
+def normaliseer_mega_prijzen(attributes: dict) -> list[tuple[int, int, float, float]]:
+    """Lees afname- en ontlaadwaarde uit volledige Mega-kwartieren."""
+    contract_start = _parse_tijdstip(attributes.get("contract_start"))
+    if contract_start is None:
+        return []
+
+    resultaat: dict[int, tuple[int, int, float, float]] = {}
+    for reeks in ("raw_today", "raw_tomorrow"):
+        regels = attributes.get(reeks)
+        if not isinstance(regels, list):
+            continue
+        for regel in regels:
+            if not isinstance(regel, dict):
+                continue
+            start = _parse_tijdstip(regel.get("start"))
+            einde = _parse_tijdstip(regel.get("end"))
+            if einde is None and isinstance(regel.get("start"), int):
+                einde = start + KWARTIER_SECONDEN
+            inkoop = _parse_prijs(regel.get("buy_price", regel.get("value")))
+            verkoop = _parse_prijs(regel.get("sell_price"))
+            if (
+                start is None or einde is None or inkoop is None or verkoop is None
+                or start < contract_start or start % KWARTIER_SECONDEN
+                or einde - start != KWARTIER_SECONDEN
+            ):
+                continue
+            resultaat[start] = (start, einde, inkoop, verkoop)
+    return [resultaat[start] for start in sorted(resultaat)]
+
+
 @dataclass(frozen=True)
 class KwartierResultaat:
-    quarter_start: int
-    quarter_end: int
-    price_eur_kwh: float
     import_start_kwh: float
     import_end_kwh: float
     export_start_kwh: float
     export_end_kwh: float
     import_kwh: float
     export_kwh: float
-    import_cost_eur: float
-    export_revenue_eur: float
-    net_result_eur: float
 
 
 class KwartierLedger:
@@ -122,6 +164,9 @@ class KwartierLedger:
         export_entity: str,
         legacy_price_entity: str,
         timezone_name: str = "Europe/Amsterdam",
+        p1_afname: Iterable[str] = (),
+        p1_teruglevering: Iterable[str] = (),
+        p1_prijsbron: str | None = None,
     ) -> None:
         self.ledger_db_path = ledger_db_path
         self.recorder_db_path = recorder_db_path
@@ -129,6 +174,9 @@ class KwartierLedger:
         self.export_entity = export_entity
         self.legacy_price_entity = legacy_price_entity
         self.timezone = ZoneInfo(timezone_name)
+        self.p1_afname = tuple(p1_afname)
+        self.p1_teruglevering = tuple(p1_teruglevering)
+        self.p1_prijsbron = p1_prijsbron if self.p1_afname and self.p1_teruglevering else None
 
     def _open_ledger(self) -> sqlite3.Connection:
         parent = Path(self.ledger_db_path).expanduser().parent
@@ -155,12 +203,14 @@ class KwartierLedger:
                     quarter_start INTEGER PRIMARY KEY,
                     quarter_end INTEGER NOT NULL,
                     price_eur_kwh REAL,
+                    export_price_eur_kwh REAL,
                     import_start_kwh REAL,
                     import_end_kwh REAL,
                     export_start_kwh REAL,
                     export_end_kwh REAL,
                     import_kwh REAL,
                     export_kwh REAL,
+                    p1_net_kwh REAL,
                     import_cost_eur REAL,
                     export_revenue_eur REAL,
                     net_result_eur REAL,
@@ -180,54 +230,66 @@ class KwartierLedger:
                 );
                 """
             )
+            verbinding.execute("BEGIN IMMEDIATE")
+            kolommen = {kolom["name"] for kolom in verbinding.execute("PRAGMA table_info(zendure_quarters)")}
+            if "export_price_eur_kwh" not in kolommen:
+                verbinding.execute("ALTER TABLE zendure_quarters ADD COLUMN export_price_eur_kwh REAL")
+            if "p1_net_kwh" not in kolommen:
+                verbinding.execute("ALTER TABLE zendure_quarters ADD COLUMN p1_net_kwh REAL")
 
     def bewaar_prijzen(
         self,
-        prijzen: Iterable[tuple[int, int, float]],
+        prijzen: Iterable[tuple[int, int, float] | tuple[int, int, float, float]],
         *,
         source: str,
         updated_at: int | None = None,
     ) -> int:
-        regels = list(prijzen)
+        nu = int(updated_at if updated_at is not None else time.time())
+        regels = [
+            (start, einde, inkoop, verkoop[0] if verkoop else None, source, nu)
+            for start, einde, inkoop, *verkoop in prijzen
+        ]
         if not regels:
             return 0
-        nu = int(updated_at if updated_at is not None else time.time())
         with closing(self._open_ledger()) as verbinding, verbinding:
             verbinding.executemany(
                 """
                 INSERT INTO zendure_quarters (
-                    quarter_start, quarter_end, price_eur_kwh,
+                    quarter_start, quarter_end, price_eur_kwh, export_price_eur_kwh,
                     status, price_source, updated_at
-                ) VALUES (?, ?, ?, 'pending', ?, ?)
+                ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
                 ON CONFLICT(quarter_start) DO UPDATE SET
                     quarter_end = excluded.quarter_end,
                     price_eur_kwh = excluded.price_eur_kwh,
-                    import_cost_eur = CASE
-                        WHEN zendure_quarters.status = 'complete'
-                          AND zendure_quarters.import_kwh IS NOT NULL
-                        THEN zendure_quarters.import_kwh * excluded.price_eur_kwh
-                        ELSE zendure_quarters.import_cost_eur
-                    END,
-                    export_revenue_eur = CASE
-                        WHEN zendure_quarters.status = 'complete'
-                          AND zendure_quarters.export_kwh IS NOT NULL
-                        THEN zendure_quarters.export_kwh * excluded.price_eur_kwh
-                        ELSE zendure_quarters.export_revenue_eur
-                    END,
-                    net_result_eur = CASE
-                        WHEN zendure_quarters.status = 'complete'
-                          AND zendure_quarters.import_kwh IS NOT NULL
-                          AND zendure_quarters.export_kwh IS NOT NULL
-                        THEN (zendure_quarters.export_kwh - zendure_quarters.import_kwh)
-                             * excluded.price_eur_kwh
-                        ELSE zendure_quarters.net_result_eur
-                    END,
+                    export_price_eur_kwh = excluded.export_price_eur_kwh,
                     price_source = excluded.price_source,
                     updated_at = excluded.updated_at
                 """,
-                [(start, einde, prijs, source, nu) for start, einde, prijs in regels],
+                regels,
             )
+            self._herwaardeer_kwartieren(verbinding, (regel[0] for regel in regels))
         return len(regels)
+
+    @staticmethod
+    def _herwaardeer_kwartieren(verbinding: sqlite3.Connection, starts: Iterable[int]) -> None:
+        wijzigingen = []
+        for start in starts:
+            rij = verbinding.execute(
+                """SELECT import_kwh, export_kwh, p1_net_kwh, price_eur_kwh,
+                          COALESCE(export_price_eur_kwh, price_eur_kwh)
+                   FROM zendure_quarters WHERE quarter_start = ? AND status = 'complete'
+                   AND import_kwh IS NOT NULL AND export_kwh IS NOT NULL""",
+                (start,),
+            ).fetchone()
+            if rij is not None:
+                afname, ontlading, p1_net, inkoop, verkoop = rij
+                kosten, waarde = waardeer_kwartier(afname, ontlading, inkoop, verkoop, p1_net)
+                wijzigingen.append((kosten, waarde, waarde - kosten, start))
+        verbinding.executemany(
+            """UPDATE zendure_quarters SET import_cost_eur = ?, export_revenue_eur = ?,
+                   net_result_eur = ? WHERE quarter_start = ?""",
+            wijzigingen,
+        )
 
     @staticmethod
     def _metadata_id(verbinding: sqlite3.Connection, entity_id: str) -> int | None:
@@ -242,18 +304,21 @@ class KwartierLedger:
         verbinding: sqlite3.Connection,
         metadata_id: int,
         timestamp: int,
+        *,
+        eis_beschikbaar: bool = False,
     ) -> float | None:
+        tijdkolom = "last_updated_ts" if eis_beschikbaar else "COALESCE(last_updated_ts, last_changed_ts)"
         rij = verbinding.execute(
-            """
+            f"""
             SELECT state
             FROM states
             WHERE metadata_id = ?
-              AND COALESCE(last_updated_ts, last_changed_ts) <= ?
-              AND lower(state) NOT IN ('', 'none', 'unknown', 'unavailable')
-            ORDER BY COALESCE(last_updated_ts, last_changed_ts) DESC, state_id DESC
+              AND {tijdkolom} <= ?
+              AND (? OR lower(state) NOT IN ('', 'none', 'unknown', 'unavailable'))
+            ORDER BY {tijdkolom} DESC, state_id DESC
             LIMIT 1
             """,
-            (metadata_id, timestamp),
+            (metadata_id, timestamp, eis_beschikbaar),
         ).fetchone()
         if not rij:
             return None
@@ -263,48 +328,89 @@ class KwartierLedger:
             return None
         return waarde if math.isfinite(waarde) else None
 
+    def _tellerstanden(
+        self, recorder: sqlite3.Connection, entity: str, start: int, einde: int,
+        *, statistiek: bool = False, eis_beschikbaar: bool = False,
+    ) -> tuple[float, float] | None:
+        if statistiek:
+            # HA bewaart de eindstand onder het begin van het vijfminutenblok.
+            standen = [
+                rij[0] for rij in recorder.execute(
+                    """
+                    SELECT s."sum" FROM statistics_short_term AS s
+                    JOIN statistics_meta AS m ON m.id = s.metadata_id
+                    WHERE m.statistic_id = ? AND s.start_ts IN (?, ?)
+                    ORDER BY s.start_ts
+                    """,
+                    (entity, start - 300, einde - 300),
+                )
+            ]
+            if len(standen) != 2:
+                return None
+            begin, eind = standen
+        else:
+            metadata_id = self._metadata_id(recorder, entity)
+            if metadata_id is None:
+                return None
+            begin, eind = (
+                self._laatste_numerieke_staat(recorder, metadata_id, grens, eis_beschikbaar=eis_beschikbaar)
+                for grens in (start, einde)
+            )
+        if begin is None or eind is None or not math.isfinite(begin) or not math.isfinite(eind):
+            return None
+        return begin, eind
+
+    def _lees_p1_netto(
+        self, recorder: sqlite3.Connection, start: int, einde: int, *, statistiek: bool,
+    ) -> float | None:
+        netto = 0.0
+        for richting, entiteiten in ((1, self.p1_afname), (-1, self.p1_teruglevering)):
+            for entity in entiteiten:
+                standen = self._tellerstanden(
+                    recorder, entity, start, einde, statistiek=statistiek, eis_beschikbaar=True
+                )
+                if standen is None:
+                    return None
+                begin, eind = standen
+                if eind < begin:
+                    return None
+                netto += richting * (eind - begin)
+        return netto
+
     def _bouw_resultaat(
         self,
         recorder: sqlite3.Connection,
         quarter_start: int,
         quarter_end: int,
-        prijs: float,
+        *,
+        eis_beschikbaar: bool = False,
+        statistiek: bool = False,
     ) -> KwartierResultaat | None:
-        import_id = self._metadata_id(recorder, self.import_entity)
-        export_id = self._metadata_id(recorder, self.export_entity)
-        if import_id is None or export_id is None:
+        afname, ontlading = (
+            self._tellerstanden(
+                recorder, meter, quarter_start, quarter_end,
+                eis_beschikbaar=eis_beschikbaar, statistiek=statistiek,
+            )
+            for meter in (self.import_entity, self.export_entity)
+        )
+        if afname is None or ontlading is None:
             return None
 
-        import_start = self._laatste_numerieke_staat(recorder, import_id, quarter_start)
-        import_end = self._laatste_numerieke_staat(recorder, import_id, quarter_end)
-        export_start = self._laatste_numerieke_staat(recorder, export_id, quarter_start)
-        export_end = self._laatste_numerieke_staat(recorder, export_id, quarter_end)
-        if None in (import_start, import_end, export_start, export_end):
-            return None
-
-        assert import_start is not None and import_end is not None
-        assert export_start is not None and export_end is not None
+        import_start, import_end = afname
+        export_start, export_end = ontlading
         import_delta = import_end - import_start
         export_delta = export_end - export_start
         if import_delta < -1e-9 or export_delta < -1e-9:
             return None
         import_delta = max(0.0, import_delta)
         export_delta = max(0.0, export_delta)
-        kosten = import_delta * prijs
-        opbrengst = export_delta * prijs
         return KwartierResultaat(
-            quarter_start=quarter_start,
-            quarter_end=quarter_end,
-            price_eur_kwh=prijs,
             import_start_kwh=import_start,
             import_end_kwh=import_end,
             export_start_kwh=export_start,
             export_end_kwh=export_end,
             import_kwh=import_delta,
             export_kwh=export_delta,
-            import_cost_eur=kosten,
-            export_revenue_eur=opbrengst,
-            net_result_eur=opbrengst - kosten,
         )
 
     def settle_quarter(self, quarter_start: int, *, updated_at: int | None = None) -> bool:
@@ -312,7 +418,7 @@ class KwartierLedger:
         with closing(self._open_ledger()) as ledger:
             prijsrij = ledger.execute(
                 """
-                SELECT quarter_end, price_eur_kwh
+                SELECT quarter_end, price_source
                 FROM zendure_quarters
                 WHERE quarter_start = ? AND price_eur_kwh IS NOT NULL
                 """,
@@ -322,50 +428,61 @@ class KwartierLedger:
             return False
 
         quarter_end = int(prijsrij["quarter_end"])
-        prijs = float(prijsrij["price_eur_kwh"])
         if quarter_end - quarter_start != KWARTIER_SECONDEN:
             return False
 
+        vereist_p1 = self.p1_prijsbron is not None and prijsrij["price_source"] == self.p1_prijsbron
+        p1_net = None
+        settlement_source = "recorder_states"
         try:
             with closing(self._open_recorder()) as recorder:
+                recorder.execute("BEGIN")
                 resultaat = self._bouw_resultaat(
-                    recorder, quarter_start, quarter_end, prijs
+                    recorder, quarter_start, quarter_end, eis_beschikbaar=vereist_p1
                 )
+                if vereist_p1:
+                    settlement_source = "p1_batterij_kwartier"
+                    p1_net = self._lees_p1_netto(recorder, quarter_start, quarter_end, statistiek=False)
+                    if resultaat is None or p1_net is None:
+                        settlement_source = "p1_batterij_statistiek"
+                        resultaat = self._bouw_resultaat(recorder, quarter_start, quarter_end, statistiek=True)
+                        p1_net = self._lees_p1_netto(recorder, quarter_start, quarter_end, statistiek=True)
         except sqlite3.Error:
             return False
-        if resultaat is None:
+        if resultaat is None or (vereist_p1 and p1_net is None):
             return False
 
         nu = int(updated_at if updated_at is not None else time.time())
         with closing(self._open_ledger()) as ledger, ledger:
-            ledger.execute(
+            update = ledger.execute(
                 """
                 UPDATE zendure_quarters SET
-                    price_eur_kwh = ?,
-                    import_start_kwh = ?, import_end_kwh = ?,
-                    export_start_kwh = ?, export_end_kwh = ?,
-                    import_kwh = ?, export_kwh = ?,
-                    import_cost_eur = ?, export_revenue_eur = ?,
-                    net_result_eur = ?, status = 'complete',
-                    settlement_source = 'recorder_states', updated_at = ?
-                WHERE quarter_start = ?
+                    import_start_kwh = :import_start, import_end_kwh = :import_end,
+                    export_start_kwh = :export_start, export_end_kwh = :export_end,
+                    import_kwh = :import_kwh, export_kwh = :export_kwh,
+                    p1_net_kwh = :p1_net, status = 'complete',
+                    settlement_source = :settlement_source, updated_at = :nu
+                WHERE quarter_start = :start AND quarter_end = :einde AND price_eur_kwh IS NOT NULL
+                  AND price_source IS :price_source
                 """,
-                (
-                    resultaat.price_eur_kwh,
-                    resultaat.import_start_kwh,
-                    resultaat.import_end_kwh,
-                    resultaat.export_start_kwh,
-                    resultaat.export_end_kwh,
-                    resultaat.import_kwh,
-                    resultaat.export_kwh,
-                    resultaat.import_cost_eur,
-                    resultaat.export_revenue_eur,
-                    resultaat.net_result_eur,
-                    nu,
-                    quarter_start,
-                ),
+                {
+                    "import_start": resultaat.import_start_kwh,
+                    "import_end": resultaat.import_end_kwh,
+                    "export_start": resultaat.export_start_kwh,
+                    "export_end": resultaat.export_end_kwh,
+                    "import_kwh": resultaat.import_kwh,
+                    "export_kwh": resultaat.export_kwh,
+                    "p1_net": p1_net,
+                    "settlement_source": settlement_source,
+                    "price_source": prijsrij["price_source"],
+                    "nu": nu,
+                    "start": quarter_start,
+                    "einde": quarter_end,
+                },
             )
-        return True
+            if update.rowcount == 1:
+                self._herwaardeer_kwartieren(ledger, (quarter_start,))
+        return update.rowcount == 1
 
     def settle_recente_kwartieren(
         self,
@@ -384,12 +501,12 @@ class KwartierLedger:
                     SELECT quarter_start
                     FROM zendure_quarters
                     WHERE price_eur_kwh IS NOT NULL
-                      AND status != 'complete'
+                      AND (status != 'complete' OR (price_source = ? AND p1_net_kwh IS NULL))
                       AND quarter_end <= ?
                       AND quarter_start >= ?
                     ORDER BY quarter_start
                     """,
-                    (laatste_einde, vanaf),
+                    (self.p1_prijsbron, laatste_einde, vanaf),
                 )
             ]
 
@@ -512,13 +629,17 @@ class KwartierLedger:
                 """
                 SELECT
                   COUNT(*) AS complete_quarters,
+                  COUNT(p1_net_kwh) AS p1_kwartieren,
+                  MIN(CASE WHEN p1_net_kwh IS NOT NULL THEN quarter_start END) AS p1_eerste_kwartier,
+                  COUNT(CASE WHEN price_source = ? AND p1_net_kwh IS NULL THEN 1 END) AS p1_ontbrekend,
                   COALESCE(SUM(import_cost_eur), 0) AS import_cost,
                   COALESCE(SUM(export_revenue_eur), 0) AS export_revenue,
                   COALESCE(SUM(net_result_eur), 0) AS net_result,
                   MAX(quarter_start) AS last_quarter
                 FROM zendure_quarters
                 WHERE status = 'complete'
-                """
+                """,
+                (self.p1_prijsbron,),
             ).fetchone()
             pending = verbinding.execute(
                 "SELECT COUNT(*) FROM zendure_quarters WHERE status != 'complete' AND quarter_end <= ?",
@@ -586,6 +707,12 @@ class KwartierLedger:
                 legacy_net + float(totalen["net_result"] or 0.0), 4
             ),
             "complete_kwartieren": int(totalen["complete_quarters"] or 0),
+            "p1_kwartieren": totalen["p1_kwartieren"],
+            "p1_eerste_kwartier": (
+                datetime.fromtimestamp(totalen["p1_eerste_kwartier"], self.timezone).isoformat()
+                if totalen["p1_eerste_kwartier"] is not None else None
+            ),
+            "p1_ontbrekende_kwartieren": totalen["p1_ontbrekend"],
             "openstaande_kwartieren": int(pending or 0),
             "laatste_kwartier_utc": (
                 datetime.fromtimestamp(int(totalen["last_quarter"]), timezone.utc).isoformat()
@@ -638,6 +765,9 @@ class ZendureKwartieradministratie(hass.Hass):
                 "legacy_price_entity", "sensor.zonneplan_current_electricity_tariff"
             ),
             timezone_name=self.args.get("timezone", "Europe/Amsterdam"),
+            p1_afname=self.args.get("p1_afname", ()),
+            p1_teruglevering=self.args.get("p1_teruglevering", ()),
+            p1_prijsbron=self._price_entity,
         )
         self._ledger.initialiseer()
         self.listen_state(self._prijs_gewijzigd, self._price_entity, attribute="all")
@@ -655,6 +785,10 @@ class ZendureKwartieradministratie(hass.Hass):
     def _lees_en_bewaar_prijzen(self) -> int:
         alle_data = self.get_state(self._price_entity, attribute="all")
         attributes = alle_data.get("attributes", {}) if isinstance(alle_data, dict) else {}
+        if "contract_start" in attributes:
+            return self._ledger.bewaar_prijzen(
+                normaliseer_mega_prijzen(attributes), source=self._price_entity
+            )
         prijzen = normaliseer_forecast(attributes.get("forecast"))
 
         huidige_prijs = _parse_prijs(
@@ -716,6 +850,9 @@ class ZendureKwartieradministratie(hass.Hass):
                 "unit_of_measurement": "EUR",
                 "device_class": "monetary",
                 "state_class": "total",
+                "p1_afname": list(self._ledger.p1_afname),
+                "p1_teruglevering": list(self._ledger.p1_teruglevering),
+                "p1_prijsbron": self._ledger.p1_prijsbron,
                 **overzicht,
             },
         )

@@ -1058,6 +1058,55 @@ views:
                 name: Import
               - entity: sensor.zendure_2400_ac_energie_export
                 name: Export
+          - type: custom:apexcharts-card
+            grid_options:
+              columns: full
+            visibility:
+              - condition: state
+                entity: sensor.mega_stroom_afnameprijs
+                state_not: unavailable
+              - condition: state
+                entity: sensor.mega_stroom_afnameprijs
+                state_not: unknown
+            header:
+              show: true
+              title: Mega-stroomprijs per kwartier
+              show_states: true
+              colorize_states: true
+            graph_span: 2d
+            span:
+              start: day
+            now:
+              show: true
+              label: Nu
+            all_series_config:
+              type: line
+              curve: stepline
+              extend_to: false
+              stroke_width: 2
+              float_precision: 3
+              show:
+                in_header: raw
+              data_generator: |
+                const slots = [
+                  ...(entity.attributes.raw_today || []),
+                  ...(entity.attributes.raw_tomorrow || []),
+                ];
+                const points = slots.map(slot => [slot.start * 1000, slot.value]);
+                const last = slots.at(-1);
+                if (last) points.push([(last.start + 900) * 1000, last.value]);
+                return points;
+            series:
+              - entity: sensor.mega_stroom_afnameprijs
+                name: Afname
+                color: '#1267AD'
+              - entity: sensor.mega_stroom_terugleverprijs
+                name: Terugleververgoeding
+                color: '#008470'
+              - entity: sensor.mega_stroom_terugleverwaarde
+                name: Teruglevering met saldeertegoed
+                color: '#BD5B15'
+                stroke_dash: 5
       - type: grid
         cards:
           - type: heading

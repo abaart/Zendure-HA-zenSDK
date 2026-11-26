@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 
 WATTWANNEER_URL = "https://wattwanneer.nl/public/week_forecast.json"
-SUCCES_INTERVAL_SECONDEN = 12 * 60 * 60
+OPHAAL_UUR = 15
 FOUT_RETRY_INTERVAL_SECONDEN = 2 * 60 * 60
 REQUEST_TIMEOUT_SECONDEN = 30
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -522,12 +522,12 @@ class WattWanneerForecastCache:
         laatste_poging = row["last_attempt_at"]
         if laatste_poging is None:
             return None
-        interval = (
-            SUCCES_INTERVAL_SECONDEN
-            if row["last_status"] == "success"
-            else FOUT_RETRY_INTERVAL_SECONDEN
-        )
-        return int(laatste_poging) + interval
+        if row["last_status"] != "success":
+            return int(laatste_poging) + FOUT_RETRY_INTERVAL_SECONDEN
+        lokaal = datetime.fromtimestamp(int(laatste_poging), FORECAST_TIJDZONE)
+        volgende_datum = lokaal.date() + timedelta(days=lokaal.hour >= OPHAAL_UUR)
+        volgende = datetime.combine(volgende_datum, datetime.min.time(), FORECAST_TIJDZONE).replace(hour=OPHAAL_UUR)
+        return int(volgende.timestamp())
 
     @classmethod
     def _bouw_resultaat(
@@ -668,8 +668,8 @@ class WattWanneerForecastCache:
             raise WattWanneerFout("SQLite-cache verloor singleton-rij na fout")
         return row
 
-    def haal(self, *, now_epoch: int) -> WattWanneerCacheResultaat:
-        """Haalt alleen op wanneer de persistente succes- of foutinterval verstreken is."""
+    def haal(self, *, now_epoch: int, valideer: Callable[[list[dict]], None] | None = None) -> WattWanneerCacheResultaat:
+        """Ververs vanaf 15:00 en bewaar alleen een bruikbare forecast."""
         self.initialiseer()
         uitvoeren, row, fetch_id = self._reserveer_poging(int(now_epoch))
         if not uitvoeren:
@@ -680,6 +680,8 @@ class WattWanneerForecastCache:
         try:
             downloader = self.downloader or download_wattwanneer_forecast
             records = normaliseer_forecast_payload(downloader(self.url))
+            if valideer is not None:
+                valideer(records)
             generated_at = str(records[0]["generated_at"])
             payload_json = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:

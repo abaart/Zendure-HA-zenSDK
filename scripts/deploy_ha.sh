@@ -132,12 +132,18 @@ sync_apps_yaml_sections() {
   cp "${remote_apps}" "${current_apps}"
 
   local section
+  local merge_args
   for section in "${APPDAEMON_APP_NAMES[@]}"; do
-    python3 "${REPO_ROOT}/scripts/merge_apps_yaml.py" \
-      --section "${section}" \
-      --source "${REPO_ROOT}/appdaemon/apps/apps.yaml" \
-      --remote "${current_apps}" \
+    merge_args=(
+      --section "${section}"
+      --source "${REPO_ROOT}/appdaemon/apps/apps.yaml"
+      --remote "${current_apps}"
       --output "${next_apps}"
+    )
+    if [[ "${section}" == "zendure_kwartieradministratie" ]]; then
+      merge_args+=(--keep-existing)
+    fi
+    python3 "${REPO_ROOT}/scripts/merge_apps_yaml.py" "${merge_args[@]}"
     mv "${next_apps}" "${current_apps}"
   done
 
@@ -181,6 +187,8 @@ require_command curl
 echo "Deploy naar ${HA_SSH_USER}@${HA_SSH_HOST}:${HA_CONFIG_DIR}"
 
 sync_apps_yaml_sections
+sync_file "appdaemon/apps/mega_tarieven.py" "appdaemon/apps/mega_tarieven.py"
+sync_file "appdaemon/apps/strategie_kalender.py" "appdaemon/apps/strategie_kalender.py"
 sync_file "appdaemon/apps/dynamisch_handelen.py" "appdaemon/apps/dynamisch_handelen.py"
 sync_file "appdaemon/apps/strategie_dp.py" "appdaemon/apps/strategie_dp.py"
 sync_file "appdaemon/apps/wattwanneer_forecast.py" "appdaemon/apps/wattwanneer_forecast.py"

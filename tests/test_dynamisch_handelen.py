@@ -77,7 +77,7 @@ class _VasteForecastCache:
         self.nordpool_calls = []
         self.kalibratie_calls = []
 
-    def haal(self, *, now_epoch: int) -> WattWanneerCacheResultaat:
+    def haal(self, *, now_epoch: int, valideer=None) -> WattWanneerCacheResultaat:
         return self.resultaat
 
     def lees_status(self) -> WattWanneerCacheResultaat:
@@ -93,6 +93,33 @@ class _VasteForecastCache:
     def bewaar_prijskalibratie(self, **kwargs):
         self.kalibratie_calls.append(kwargs)
         return len(self.kalibratie_calls)
+
+
+def test_mega_prijshorizon_scheidt_afname_en_teruglevering_rond_jaargrens():
+    zone = ZoneInfo("Europe/Amsterdam")
+    start = datetime(2026, 12, 31, 23, 15, tzinfo=zone)
+    bron = "sensor.mega_stroom_afnameprijs"
+    app = _maak_app({
+        "input_text.dynamisch_nordpool_sensor": bron,
+        bron: {"attributes": {
+            "mega_voorwaarden": {
+                "afnameopslag": 0.007, "terugleveropslag": 0.013,
+                "energiebelasting_2026": 0.09161, "energiebelasting_2027": 0.08802,
+            },
+            "raw_today": [{"start": int(start.timestamp()), "value": 0.25, "spot": -0.05}],
+        }},
+    })
+    app._huidige_planning_tijd = lambda: start
+
+    huidig, voor_grens, na_grens, *_ = app._haal_prijsslots()
+
+    assert huidig["buy_price"] == pytest.approx(0.0588181)
+    assert huidig["sell_price"] == pytest.approx(0.0346181)
+    assert huidig["mega_na_saldering"]["sell_price"] == pytest.approx(-0.06573)
+    assert voor_grens["prijs_is_fallback"]
+    assert voor_grens["end"] == na_grens["start"] == datetime(2027, 1, 1, tzinfo=zone)
+    assert na_grens["buy_price"] == pytest.approx(0.0544742)
+    assert na_grens["sell_price"] == pytest.approx(-0.06573)
 
 
 def _history_item(state: str, tijd: str) -> dict:
@@ -148,6 +175,85 @@ def _maak_app(
     return app
 
 
+@pytest.mark.parametrize("p1_actief", (True, False))
+def test_dagwinst_combineert_bewaarde_kwartieren_en_lopende_p1_meting(monkeypatch, p1_actief):
+    zone = ZoneInfo("Europe/Amsterdam")
+    begin = datetime(2027, 1, 1, tzinfo=zone)
+    nu = begin + timedelta(minutes=35)
+
+    class Klok(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return nu.astimezone(tz)
+
+    monkeypatch.setattr(dynamisch_handelen_module, "datetime", Klok)
+    bron = "sensor.mega_stroom_afnameprijs"
+    rows = [
+        dict(quarter_start=int(begin.timestamp()) + i * 900,
+             quarter_end=int(begin.timestamp()) + (i + 1) * 900,
+             status="pending", price_eur_kwh=0.30, export_price_eur_kwh=0.10,
+             price_source=bron)
+        for i in range(192)
+    ]
+    rows[0].update(status="complete", price_source="sensor.zonneplan", p1_net_kwh=None,
+                   import_cost_eur=0.05, export_revenue_eur=0.08)
+    rows[1].update(status="complete", p1_net_kwh=0.0,
+                   import_cost_eur=0.00, export_revenue_eur=0.09)
+    monkeypatch.setattr(dynamisch_handelen_module, "lees_kwartieren", lambda *args: rows)
+    batterij_afname = "sensor.zendure_2400_ac_energie_import"
+    batterij_ontlading = "sensor.zendure_2400_ac_energie_export"
+    p1_afname = ["sensor.p1_afname_1", "sensor.p1_afname_2"]
+    p1_teruglevering = ["sensor.p1_teruglevering_1", "sensor.p1_teruglevering_2"]
+    standen = {batterij_afname: (10.0, 10.0), batterij_ontlading: (11.0, 11.5)}
+    for entity in p1_afname + p1_teruglevering:
+        standen[entity] = (20.0, 20.0)
+    standen[p1_afname[1]] = (20.0, 20.1)
+    app = _maak_app(states={
+        **{entity: eind for entity, (_, eind) in standen.items()},
+        "sensor.zendure_2400_ac_totale_capaciteit": 5.0,
+        "sensor.zendure_2400_ac_kwartieradministratie": {"attributes": {
+            "p1_prijsbron": bron if p1_actief else None,
+            "p1_afname": p1_afname,
+            "p1_teruglevering": p1_teruglevering,
+        }},
+    })
+    app._historische_float_state = lambda entity, moment, **kwargs: (
+        standen[entity][0] if entity in standen else 50.0, "history"
+    )
+    gepubliceerd = {}
+    app.set_state = lambda entity, **kwargs: gepubliceerd.update({entity: kwargs})
+    schema = [dict(start=nu.isoformat(), end=(begin + timedelta(days=2)).isoformat(),
+                   actie="rust", soc_voor_pct=50, soc_na_pct=50)]
+
+    app._ververs_dagwinst({"schema": schema, "eta_ontlaad": 1.0})
+
+    vandaag = gepubliceerd["sensor.dynamisch_winst_vandaag"]["attributes"]
+    assert vandaag["gerealiseerde_kwartieren_p1"] == (2 if p1_actief else 1)
+    assert vandaag["gerealiseerde_kwartieren_batterijtarief"] == (1 if p1_actief else 2)
+    assert vandaag["gerealiseerde_kasstroom_eur"] == pytest.approx(
+        0.03 + 0.09 + 0.50 * (0.30 if p1_actief else 0.10)
+    )
+    assert vandaag["verwachte_kasstroom_eur"] == 0
+    morgen = gepubliceerd["sensor.dynamisch_winst_morgen"]["attributes"]
+    assert morgen["gerealiseerde_kwartieren_p1"] == 0
+    assert morgen["gerealiseerde_kwartieren_batterijtarief"] == 0
+
+
+def test_meterstand_op_grens_gebruikt_geen_later_meetpunt():
+    grens = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    entity = "sensor.p1_afname"
+    calls = []
+    app = _maak_app(
+        states={entity: "12.5"},
+        history={entity: [_history_item("12.4", (grens + timedelta(seconds=0.5)).isoformat())]},
+        history_calls=calls,
+    )
+
+    assert app._historische_float_state(entity, grens, op_grens=True)[0] is None
+    assert calls[0]["kwargs"]["start_time"] == grens
+    assert calls[0]["kwargs"]["end_time"] == grens + timedelta(seconds=1)
+
+
 def _slot(start: datetime, duur_uren: float, label: str) -> dict:
     return {
         "start": start.isoformat(),
@@ -187,6 +293,8 @@ def test_initialize_plans_strategy_once_per_hour_at_minute_55():
     state_listeners = []
     startup_taken = []
     app.run_hourly = lambda callback, start: geplande_taken.append((callback, start))
+    app.run_every = lambda *args: None
+    app.run_daily = lambda *args: None
     app.run_in = lambda callback, delay, **kwargs: startup_taken.append((callback, delay, kwargs))
     app.listen_state = lambda callback, entity, **kwargs: state_listeners.append(entity)
     app._zet_berekening_bezig = lambda bezig: None
@@ -451,7 +559,7 @@ def test_na_saldering_verlaagt_alleen_de_verkoopprijs(monkeypatch):
 def test_geen_prijsdata_publiceert_drie_strategiesensoren():
     app = _maak_app()
     app._berekening_generatie = 4
-    app._haal_prijsslots = lambda: []
+    app._haal_prijsslots = lambda **kwargs: []
     gepubliceerd = []
     app.set_state = lambda entity, state, attributes: gepubliceerd.append(
         (entity, state, attributes)
@@ -841,6 +949,8 @@ class TestKwartierPrijsslots:
             1.21 * float(forecast_slots[0]["ruwe_forecast_prijs"]) + 0.13564
         )
         assert app._laatste_wattwanneer_metadata["status"] == "ok"
+        assert app._laatste_wattwanneer_metadata["succes_interval_uren"] is None
+        assert app._laatste_wattwanneer_metadata["ophaal_planning"] == "dagelijks vanaf 15:00 Europe/Amsterdam"
         assert app._laatste_wattwanneer_metadata["kalibratie_factor"] == pytest.approx(1.21)
         assert app._wattwanneer_cache.nordpool_calls[0]["price_entity"] == bron_entity
         assert len(app._wattwanneer_cache.nordpool_calls[0]["slots"]) == len(kwartieren)
@@ -1376,6 +1486,7 @@ class TestStrategieAdvies:
         advies = gepubliceerde_states[-1]
         attributes = advies["attributes"]
         assert advies["entity"] == "sensor.dynamisch_strategie_advies"
+        # The deployed advice also requires measured power history, absent here.
         assert advies["state"] == "te_weinig_meetdata"
         assert attributes["geanalyseerde_slots"] == 8
         assert attributes["temperatuur_vergelijkingen"] == 8
@@ -1558,9 +1669,9 @@ def test_strategie_dashboard_groepeert_korte_instellingen():
     assert "wordt niet gebruikt" in tekst
 
 
-def test_bouw_grafiek_slots_bewaart_laatste_zes_uur():
+def test_bouw_grafiek_slots_bewaart_laatste_acht_uur():
     nu = datetime(2026, 5, 24, 14, 0, tzinfo=timezone.utc)
-    oud = _slot(nu - timedelta(hours=8), 1, "te-oud")
+    oud = _slot(nu - timedelta(hours=10), 1, "te-oud")
     recent = _slot(nu - timedelta(hours=5), 1, "recent")
     toekomst = _slot(nu + timedelta(hours=1), 1, "toekomst")
 
@@ -1582,7 +1693,7 @@ def test_bouw_grafiek_slots_gebruikt_nieuwe_slot_bij_dubbele_tijd():
 
 def test_haal_grafiek_slots_uit_history_items_leest_recente_slots():
     nu = datetime(2026, 5, 24, 14, 0, tzinfo=timezone.utc)
-    oud = _slot(nu - timedelta(hours=8), 1, "te-oud")
+    oud = _slot(nu - timedelta(hours=10), 1, "te-oud")
     recent_vroeg = _slot(nu - timedelta(hours=2), 1, "recent-vroeg")
     recent_laat = _slot(nu - timedelta(hours=2), 1, "recent-laat")
     te_laat_gepubliceerd = _slot(nu - timedelta(hours=1), 1, "na-slot-einde")
@@ -1680,3 +1791,25 @@ def test_planning_breekt_af_bij_forecast_zonder_vooruitgang(monkeypatch, mode):
                         lambda *a: {'slots': forecast, 'meetpunten': 1, 'factor': 1.,
                                     'opslag_eur_kwh': 0., 'max_restfout_eur_kwh': 0.})
     assert app._haal_prijsslots() == []
+@pytest.mark.parametrize('variant', ['geldig', 'oud', 'model', 'weinig_overlap'])
+def test_nieuwe_forecast_wordt_voor_opslaan_op_relevante_dag_getoetst(variant):
+    tz = ZoneInfo('Europe/Amsterdam')
+    nu = datetime(2026, 11, 10, 15, tzinfo=tz)
+    morgen = datetime(2026, 11, 11, tzinfo=tz)
+    records = [
+        {'datetime': (morgen + timedelta(hours=i)).strftime('%Y-%m-%d %H:%M'),
+         'price_eur_kwh': 0.05 + i / 1000,
+         'source': 'model' if variant == 'model' else 'entsoe_day_ahead',
+         'generated_at': '20261109_1320' if variant == 'oud' else '20261110_1320'}
+        for i in range(24)
+    ]
+    kwartieren = [
+        {'start': morgen + timedelta(minutes=15*i), 'end': morgen + timedelta(minutes=15*(i+1)),
+         'price': 1.21*(0.05+(i//4)/1000)+0.13564, 'duration_h': .25}
+        for i in range(20 if variant == 'weinig_overlap' else 96)
+    ]
+    if variant == 'geldig':
+        dynamisch_handelen_module.valideer_nieuwe_wattwanneer_forecast(records, kwartieren, nu)
+    else:
+        with pytest.raises(ValueError, match='nieuwe forecast niet bruikbaar'):
+            dynamisch_handelen_module.valideer_nieuwe_wattwanneer_forecast(records, kwartieren, nu)

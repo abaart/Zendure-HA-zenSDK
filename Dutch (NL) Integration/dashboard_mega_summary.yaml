@@ -1,0 +1,46 @@
+views:
+  - title: Summary
+    path: summary
+    type: sections
+    max_columns: 1
+    sections:
+      - type: grid
+        cards:
+          - type: custom:apexcharts-card
+            grid_options:
+              columns: full
+            header:
+              show: true
+              title: Mega-stroomprijs per kwartier
+              show_states: true
+              colorize_states: true
+            graph_span: 2d
+            span:
+              start: day
+            now:
+              show: true
+              label: Nu
+            all_series_config:
+              type: line
+              curve: stepline
+              extend_to: false
+              stroke_width: 2
+              float_precision: 3
+              show:
+                in_header: raw
+              data_generator: |
+                const slots = [
+                  ...(entity.attributes.raw_today || []),
+                  ...(entity.attributes.raw_tomorrow || []),
+                ];
+                const points = slots.map(slot => [slot.start * 1000, slot.value]);
+                const last = slots.at(-1);
+                if (last) points.push([(last.start + 900) * 1000, last.value]);
+                return points;
+            series:
+              - entity: sensor.mega_stroom_afnameprijs
+                name: Afname
+                color: '#1267AD'
+              - entity: sensor.mega_stroom_terugleverwaarde
+                name: Terugleverwaarde
+                color: '#BD5B15'

@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "appdaemon" / "apps"))
 from wattwanneer_forecast import (  # noqa: E402
     FIREFOX_MAC_HEADERS,
     FOUT_RETRY_INTERVAL_SECONDEN,
-    SUCCES_INTERVAL_SECONDEN,
     WattWanneerForecastCache,
     download_wattwanneer_forecast,
 )
@@ -70,7 +69,7 @@ def test_download_gebruikt_firefox_mac_headers_en_bewaart_geen_p10_p90():
     }
 
 
-def test_succes_wordt_over_herstart_12_uur_geblokkeerd(tmp_path):
+def test_succes_wordt_over_herstart_tot_volgende_15_uur_geblokkeerd(tmp_path):
     db_path = tmp_path / "zendure_kwartieren.sqlite"
     calls = []
 
@@ -94,13 +93,13 @@ def test_succes_wordt_over_herstart_12_uur_geblokkeerd(tmp_path):
         downloader=downloader,
     )
     geblokkeerd = herstart_cache.haal(
-        now_epoch=start + SUCCES_INTERVAL_SECONDEN - 1
+        now_epoch=eerste.volgende_poging_epoch - 1
     )
     assert geblokkeerd.poging_uitgevoerd is False
     assert len(calls) == 1
 
     toegestaan = herstart_cache.haal(
-        now_epoch=start + SUCCES_INTERVAL_SECONDEN
+        now_epoch=eerste.volgende_poging_epoch
     )
     assert toegestaan.poging_uitgevoerd is True
     assert len(calls) == 2
@@ -149,14 +148,15 @@ def test_mislukte_verversing_bewaart_laatste_geldige_payload(tmp_path):
         db_path=str(db_path),
         downloader=lambda url: _payload(),
     )
-    assert cache.haal(now_epoch=start).laatste_status == "success"
+    eerste = cache.haal(now_epoch=start)
+    assert eerste.laatste_status == "success"
 
     falende_cache = WattWanneerForecastCache(
         db_path=str(db_path),
         downloader=lambda url: (_ for _ in ()).throw(RuntimeError("offline")),
     )
     resultaat = falende_cache.haal(
-        now_epoch=start + SUCCES_INTERVAL_SECONDEN
+        now_epoch=eerste.volgende_poging_epoch
     )
 
     assert resultaat.laatste_status == "failure"
@@ -246,7 +246,7 @@ def test_iedere_succesvolle_fetch_bewaart_een_volledige_forecastsnapshot(tmp_pat
     start = 1_800_000_000
 
     eerste = cache.haal(now_epoch=start)
-    tweede = cache.haal(now_epoch=start + SUCCES_INTERVAL_SECONDEN)
+    tweede = cache.haal(now_epoch=eerste.volgende_poging_epoch)
 
     assert eerste.payload_fetch_id is not None
     assert tweede.payload_fetch_id is not None
@@ -410,3 +410,30 @@ def test_onvolledige_payload_wordt_als_fout_opgeslagen(tmp_path, aantal):
     assert resultaat.laatste_status == "failure"
     assert resultaat.cache_beschikbaar is False
     assert "forecast bevat" in resultaat.fout
+
+@pytest.mark.parametrize('dag', [(2026, 3, 28), (2026, 10, 24), (2026, 11, 10)])
+def test_volgende_poging_is_vijftien_uur_ook_bij_klokwisseling(tmp_path, dag):
+    tz = ZoneInfo('Europe/Amsterdam')
+    start = datetime(*dag, 15, 0, tzinfo=tz)
+    cache = WattWanneerForecastCache(db_path=str(tmp_path / 'cache.sqlite'), downloader=lambda url: _payload())
+    result = cache.haal(now_epoch=int(start.timestamp()))
+    expected = datetime.combine(start.date() + timedelta(days=1), datetime.min.time(), tz).replace(hour=15)
+    assert result.volgende_poging_epoch == int(expected.timestamp())
+    assert not cache.haal(now_epoch=int(expected.timestamp()) - 1).poging_uitgevoerd
+    assert cache.haal(now_epoch=int(expected.timestamp())).poging_uitgevoerd
+
+
+def test_afgekeurde_forecast_bewaart_vorige_en_probeert_na_twee_uur_opnieuw(tmp_path):
+    tz = ZoneInfo('Europe/Amsterdam')
+    start = int(datetime(2026, 11, 9, 15, tzinfo=tz).timestamp())
+    cache = WattWanneerForecastCache(db_path=str(tmp_path / 'cache.sqlite'), downloader=lambda url: _payload())
+    eerste = cache.haal(now_epoch=start)
+    def afkeuren(records):
+        raise ValueError('onvoldoende overlap')
+    geweigerd = cache.haal(now_epoch=eerste.volgende_poging_epoch, valideer=afkeuren)
+    assert geweigerd.laatste_status == 'failure'
+    assert geweigerd.payload_fetch_id == eerste.payload_fetch_id
+    assert geweigerd.records == eerste.records
+    assert geweigerd.volgende_poging_epoch == eerste.volgende_poging_epoch + FOUT_RETRY_INTERVAL_SECONDEN
+    assert not cache.haal(now_epoch=geweigerd.volgende_poging_epoch - 1).poging_uitgevoerd
+    assert cache.haal(now_epoch=geweigerd.volgende_poging_epoch).laatste_status == 'success'
