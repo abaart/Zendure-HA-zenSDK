@@ -83,8 +83,10 @@ from strategie_dp import (
     VERMOGEN_STAP_W,
     bereken_derating,
     bereken_laadvermogen_voor_aansturing,
+    koude_laadlimiet_800_plus,
     los_dp_op,
     rond_vermogen_omhoog,
+    verwacht_koud_laadvermogen,
 )
 from wattwanneer_forecast import (
     WATTWANNEER_URL,
@@ -2205,6 +2207,11 @@ class DynamischHandelen(hass.Hass):
                     "behouden_tot_kwartiergrens": True, "bron": "actuele_opdracht_bij_opstart",
                 }]
         behouden = behouden_schemas["sensor.dynamisch_handelsstrategie"][0]
+        thermisch = self._haal_thermische_config(slots)
+        uren = max(0.0, (dp_start_tijd - planning_nu.astimezone(timezone.utc)).total_seconds() / 3600)
+        behouden = self._verwerk_koude_laadlimieten(
+            slots, thermisch["buiten_temp_huidig_c"], behouden, uren,
+        )
         actuele_voorraad = accu.huidig_kwh
         accu.huidig_kwh = projecteer_energie(accu, behouden, planning_nu, dp_start_tijd, standby_verbruik_w)
         accu_bronnen.update({"tijd": dp_start_tijd.isoformat(), "projectie_vanaf": planning_nu.isoformat(),
@@ -2213,9 +2220,7 @@ class DynamischHandelen(hass.Hass):
         # Hele vermogensacties worden door DP gekozen. Water-filling achteraf
         # zou opnieuw te kleine vermogens en gedeeltelijke slots introduceren.
         plateau_spreiding = False
-        thermisch = self._haal_thermische_config(slots)
         if thermisch["batterij_temp_start_c"] is not None:
-            uren = max(0.0, (dp_start_tijd - planning_nu.astimezone(timezone.utc)).total_seconds() / 3600)
             temperatuur = thermisch["batterij_temp_start_c"]
             omgeving_raw = slots[0].get("buiten_temp_c", thermisch["buiten_temp_huidig_c"])
             omgeving = temperatuur if omgeving_raw is None else float(omgeving_raw)
@@ -4051,6 +4056,56 @@ class DynamischHandelen(hass.Hass):
                 break
             gekozen = temp
         return gekozen
+
+    def _verwerk_koude_laadlimieten(
+        self, slots: list[dict], buiten_temp_c: float | None, behouden: dict, uren: float,
+    ) -> dict:
+        """Projecteer per pack de haalbare AC-opname voor de drie strategieën."""
+        if self.get_state("sensor.zendure_2400_ac_productserie") != "solarFlow800Plus":
+            return behouden
+        if self._float_state("sensor.zendure_2400_ac_aantal_batterijen") != 3:
+            return behouden
+        temperaturen = tuple(
+            self._float_state(f"sensor.zendure_2400_ac_batterij_{i}_temperatuur")
+            for i in range(1, 4)
+        )
+        if any(temp is None or not math.isfinite(temp) for temp in temperaturen):
+            return behouden
+        for i in range(1, 4):
+            if self.get_state(f"sensor.zendure_{i}_health", attribute="charge_max_watts") != 1000:
+                return behouden
+
+        limieten = tuple(koude_laadlimiet_800_plus(temp) for temp in temperaturen)
+        if behouden.get("actie") == "laden" and min(limieten) < 1000:
+            opdracht_w = float(behouden.get("vermogen_w") or 0)
+            verwacht_w = float(behouden.get("verwacht_vermogen_w", opdracht_w) or 0)
+            behouden = dict(
+                behouden,
+                verwacht_vermogen_w=min(verwacht_w, verwacht_koud_laadvermogen(opdracht_w, limieten)),
+            )
+
+        # Reken voor de laadlimiet alleen met passieve afkoeling/opwarming.
+        # Ingeplande laadwarmte is onzeker en verschilt per pack.
+        # Recorder-rustblokken geven hier 4,5 uur en buiten +3,5 °C.
+        def wissel_warmte(temperaturen, buiten, duur):
+            if buiten is None or not math.isfinite(buiten):
+                return temperaturen
+            omgeving = buiten + 3.5
+            factor = 0.5 ** (duur / 4.5)
+            return tuple(omgeving + (temp - omgeving) * factor for temp in temperaturen)
+
+        temperaturen = wissel_warmte(temperaturen, buiten_temp_c, uren)
+        for slot in slots:
+            omgeving = slot.get("buiten_temp_c")
+            einde = wissel_warmte(temperaturen, omgeving, slot["duration_h"])
+            # De hele opdracht moet ook haalbaar zijn aan het koude uiteinde.
+            slot_temperaturen = [min(voor, na) for voor, na in zip(temperaturen, einde)]
+            slot["koudste_batterij_temp_c"] = min(slot_temperaturen)
+            limieten = tuple(koude_laadlimiet_800_plus(temp) for temp in slot_temperaturen)
+            if min(limieten) < 1000:
+                slot["koude_laadlimieten_w"] = limieten
+            temperaturen = einde
+        return behouden
 
     def _haal_thermische_config(self, slots: list[dict], dp_start_tijd: datetime | None = None) -> dict:
         """Leest thermische HA-config en zet buiten_temp_c op ieder prijsslot."""

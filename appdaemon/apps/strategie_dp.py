@@ -109,6 +109,14 @@ SOC_DERATING: list[tuple[float, float]] = [
     (100.0, 0.10),  # bij 100 % SoC: trickle charge (10 %)
 ]
 
+# Gemeten AC-opname per SolarFlow 800 Plus bij circa 1 kW laadopdracht.
+# Zie docs/verification/solarflow-kouderating-2026-11-30.md.
+KOUDE_LAADCURVE_800_PLUS = (
+    (0.0, 0), (2.0, 360), (7.0, 365), (9.0, 545), (11.0, 625),
+    (13.0, 645), (15.0, 785), (17.0, 825), (19.0, 905),
+    (20.0, 955), (21.0, 970), (22.0, 1000),
+)
+
 # Stapgrootte voor SoC-discretisatie (kWh per DP-tabelrij).
 # Kleiner = nauwkeuriger maar meer geheugen en rekentijd.
 # Vuistregel: kies ≤ 5 % van de energie die per slot in/uit de accu gaat.
@@ -168,8 +176,8 @@ class Accustatus:
     """
     huidig_kwh: float     # Opgeslagen kWh boven min-SoC (batterij-intern)
     max_kwh: float        # Totale bruikbare capaciteit (batterij-intern, kWh)
-    eta_laad: float       # Laadrendement (0–1): η_laad = √(RTE/100)
-    eta_ontlaad: float    # Ontlaadrendement (0–1): η_ontlaad = √(RTE/100)
+    eta_laad: float       # Gemeten AC→DC-rendement (0–1); fallback: √(RTE/100)
+    eta_ontlaad: float    # Gemeten DC→AC-rendement (0–1); fallback: √(RTE/100)
     max_laad_w: float     # Maximaal laadvermogen (W, van het net)
     max_ontlaad_w: float  # Maximaal ontlaadvermogen (W, naar het net)
 
@@ -205,6 +213,26 @@ def bereken_derating(soc_kwh: float, max_kwh: float) -> float:
 
     # Buiten het geconfigureerde bereik: gebruik de waarde van het laatste punt
     return SOC_DERATING[-1][1]
+
+
+def koude_laadlimiet_800_plus(temp_c: float) -> float:
+    """Interpoleer het verwachte AC-plafond van één omvormer."""
+    for (begin, laag), (eind, hoog) in zip(KOUDE_LAADCURVE_800_PLUS, KOUDE_LAADCURVE_800_PLUS[1:]):
+        if temp_c < eind:
+            return laag + (hoog - laag) * max(0.0, temp_c - begin) / (eind - begin)
+    return KOUDE_LAADCURVE_800_PLUS[-1][1]
+
+
+def verwacht_koud_laadvermogen(opdracht_w: float, limieten_w: tuple[float, ...]) -> float:
+    """Schat de AC-opname nadat de proxy de aanvraag over de omvormers verdeelt."""
+    if not limieten_w or opdracht_w <= 0:
+        return opdracht_w
+    # De proxy schakelt vanaf 850 W nominale vraag per actieve unit op.
+    # Welke units de proxy kiest hangt af van SoC en hysterese. Gebruik
+    # bij die onzekerheid de koudste units en een gelijke verdeling.
+    aantal = min(len(limieten_w), math.ceil(opdracht_w / 850))
+    per_unit_w = opdracht_w / aantal
+    return sum(min(per_unit_w, limiet) for limiet in sorted(limieten_w)[:aantal])
 
 
 def rond_vermogen_omhoog(vermogen_w: float, maximum_w: float) -> int:
@@ -515,6 +543,8 @@ def los_dp_op(
         slots:                   Tijdslots met 'start', 'end', 'price' (€/kWh), 'duration_h'.
                                  Optionele 'buy_price' en 'sell_price' overschrijven
                                  de prijs voor respectievelijk laden en ontladen.
+                                 'koude_laadlimieten_w' geeft optioneel het verwachte
+                                 AC-plafond per omvormer voor het hele slot.
         accu:                    Accustatus snapshot
         min_spread_ct_per_kwh:   Minimale brutosspread (ct/kWh) om te handelen
         plateau_drempel_ct:      Max prijsverschil (ct/kWh) binnen een plateau (standaard 2 ct)
@@ -671,6 +701,11 @@ def los_dp_op(
 
     laad_vermogensstappen = vermogensstappen(max_laad_w)
     ontlaad_vermogensstappen = vermogensstappen(max_ontlaad_w)
+    koude_laadlimieten = [slot.get("koude_laadlimieten_w", ()) for slot in slots]
+    koud_laadvermogen_per_t = [
+        {w: verwacht_koud_laadvermogen(w, limieten) for w in laad_vermogensstappen}
+        for limieten in koude_laadlimieten
+    ]
 
     def warmte_penalty_eur(energie_accu_kwh: float, duur_h: float, factor: float) -> float:
         if factor <= 0 or energie_accu_kwh <= 0 or duur_h <= 0 or max_kwh <= 0:
@@ -1029,7 +1064,7 @@ def los_dp_op(
             for stap_index, vermogen_w in enumerate(laad_vermogensstappen):
                 if stap_index % 16 == 0:
                     controleer_annulering()
-                werkelijk_w = min(float(vermogen_w), eff_laad_w)
+                werkelijk_w = min(koud_laadvermogen_per_t[t][vermogen_w], eff_laad_w)
                 energie_volledig = werkelijk_w / 1000.0 * duur_h * eta_laad
                 if volledige_slots and (
                     energie_volledig <= 0 or energie_volledig > ruimte_kwh + 1e-9
@@ -1276,7 +1311,8 @@ def los_dp_op(
             for vermogen in stappen:
                 controleer_annulering()
                 if actie == "laden":
-                    energie = min(vermogen, cap) / 1000.0 * duur * eta_laad
+                    verwacht_w = min(koud_laadvermogen_per_t[t][vermogen], cap)
+                    energie = verwacht_w / 1000.0 * duur * eta_laad
                     na = soc + energie
                     if energie <= 0 or na > max_kwh + 1e-9:
                         continue
@@ -1325,6 +1361,9 @@ def los_dp_op(
         if actie_code == 1:  # Laden
             derating          = bereken_derating(max(0.0, soc_kwh), max_kwh)
             eff_laad_w        = max_laad_w * derating
+            if koude_laadlimieten[t]:
+                eff_laad_w = min(eff_laad_w, koud_laadvermogen_per_t[t][gekozen_vermogen_w])
+                actie_energie_accu_kwh = min(actie_energie_accu_kwh, eff_laad_w / 1000.0 * duur_h * eta_laad)
             energie_naar_accu = max(0.0, min(actie_energie_accu_kwh, max_kwh - soc_kwh))
             energie_van_net   = energie_naar_accu / eta_laad if eta_laad > 0 else 0.0
             winst             = -energie_van_net * inkoop_prijs
@@ -1430,6 +1469,13 @@ def los_dp_op(
             slot_resultaat["geplande_actieduur_min"] = (
                 round(duur_h * 60.0, 1) if actie != "rust" else 0.0
             )
+        if "koudste_batterij_temp_c" in slot:
+            slot_resultaat["koudste_batterij_temp_c"] = round(slot["koudste_batterij_temp_c"], 2)
+            slot_resultaat["koude_laadlimiet_w"] = round(
+                verwacht_koud_laadvermogen(max_laad_w, koude_laadlimieten[t])
+            )
+        if actie == "laden" and koude_laadlimieten[t]:
+            slot_resultaat["verwacht_vermogen_w"] = round(verwacht_vermogen_w, 1)
         if thermisch_actief:
             temp_limiet_voor_c = temp_limiet_voor_soc_kwh(soc_kwh)
             temp_limiet_na_c = temp_limiet_voor_soc_kwh(soc_na_kwh)
@@ -1601,7 +1647,8 @@ def los_dp_op(
 
     herbereken_modelvelden(resultaat)
 
-    if volledige_slots or not plateau_spreiding:
+    # Plateauverdeling kent de temperatuurafhankelijke vermogensopdrachten niet.
+    if volledige_slots or not plateau_spreiding or any(koude_laadlimieten):
         return resultaat
 
     controleer_annulering()

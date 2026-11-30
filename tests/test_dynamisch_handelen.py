@@ -517,6 +517,37 @@ def test_economische_strategie_zet_keuzepenalties_uit(monkeypatch):
     }
 
 
+def test_koude_laadlimieten_volgen_packtemperatuur_en_sturen_lopend_slot_niet_bij():
+    app = _maak_app()
+    states = {
+        "sensor.zendure_2400_ac_productserie": "solarFlow800Plus",
+        "sensor.zendure_2400_ac_aantal_batterijen": "3",
+        **{f"sensor.zendure_2400_ac_batterij_{i}_temperatuur": "11" for i in range(1, 4)},
+    }
+
+    def get_state(entity, attribute=None):
+        if attribute == "charge_max_watts":
+            return 1000
+        return states.get(entity)
+
+    app.get_state = get_state
+    behouden = {"actie": "laden", "vermogen_w": 3000, "verwacht_vermogen_w": 3000}
+    slots = [{"buiten_temp_c": 0.0, "duration_h": 4.5}]
+
+    projectie = app._verwerk_koude_laadlimieten(slots, 0.0, behouden, uren=0.0)
+
+    assert projectie["verwacht_vermogen_w"] == 1875
+    assert projectie["vermogen_w"] == behouden["vermogen_w"] == 3000
+    assert behouden["verwacht_vermogen_w"] == 3000
+    assert slots[0]["koudste_batterij_temp_c"] == pytest.approx(7.25)
+    assert slots[0]["koude_laadlimieten_w"] == pytest.approx((387.5,) * 3)
+
+    states["sensor.zendure_2400_ac_batterij_3_temperatuur"] = "unavailable"
+    onbeperkt = [{"buiten_temp_c": 0.0, "duration_h": 0.25}]
+    assert app._verwerk_koude_laadlimieten(onbeperkt, 0.0, behouden, uren=0.0) is behouden
+    assert "koude_laadlimieten_w" not in onbeperkt[0]
+
+
 def test_na_saldering_verlaagt_alleen_de_verkoopprijs(monkeypatch):
     ontvangen = {}
 

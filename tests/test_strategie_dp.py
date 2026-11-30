@@ -1100,6 +1100,34 @@ class TestMinimaleSpread:
 # ── DERATING EFFECT ───────────────────────────────────────────────────────────
 
 class TestDeratingEffect:
+    def test_kou_vervroegt_laden_en_scheidt_opdracht_van_ac_opname(self):
+        accu = maak_accu(huidig_kwh=0.02, max_kwh=5, eta=0.95, max_laad_w=3000)
+        slots = maak_slots([0.10, 0.01, 0.50], duur_h=0.25)
+        opties = dict(
+            volledige_slots=True,
+            warmte_penalty_laden_factor=0,
+            warmte_penalty_ontladen_factor=0,
+            hoge_soc_verblijf_penalty_factor=0,
+            lage_soc_verblijf_penalty_factor=0,
+            standby_verbruik_w=0,
+        )
+        warm = los_dp_op(slots, accu, **opties)
+        koud = los_dp_op([
+            dict(slot, koude_laadlimieten_w=(365, 545, 625), koudste_batterij_temp_c=7.0)
+            for slot in slots
+        ], accu, **opties)
+
+        assert [s["actie"] for s in warm] == ["rust", "laden", "ontladen"]
+        assert [s["actie"] for s in koud] == ["laden", "laden", "ontladen"]
+        for slot in koud[:2]:
+            assert slot["koude_laadlimiet_w"] == 1535
+            assert slot["vermogen_w"] > slot["verwacht_vermogen_w"]
+            assert slot["verwacht_vermogen_w"] <= slot["koude_laadlimiet_w"]
+            assert slot["soc_na_kwh"] - slot["soc_voor_kwh"] == pytest.approx(
+                slot["verwacht_vermogen_w"] / 1000 * 0.25 * accu.eta_laad, abs=0.001,
+            )
+        assert koud[2]["verwacht_vermogen_w"] == warm[2]["verwacht_vermogen_w"] == 2400
+
     def test_derating_laat_dp_kleinere_vermogensstap_kiezen(self):
         """
         Bij bijna volle accu verlaagt bereken_derating() het verwachte
