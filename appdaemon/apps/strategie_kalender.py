@@ -123,7 +123,7 @@ def geplande_kasstroom(schema: list[dict], start: datetime, end: datetime,
 def kalenderdagresultaten(schema: list[dict], nu: datetime, kwartieren: list[dict],
                          soc_begin_vandaag: float, capaciteit_kwh: float, eta_ontlaad: float,
                          gerealiseerd: dict) -> list[dict]:
-    """Combineer gerealiseerde kasstroom en planning, met één voorraadprijs voor beide dagen."""
+    """Combineer kasstromen per dag, met een reden voor een onvolledige planning."""
     local_now = nu.astimezone(TIJDZONE)
     today = datetime.combine(local_now.date(), datetime.min.time(), TIJDZONE)
     tomorrow, after = today + timedelta(days=1), today + timedelta(days=2)
@@ -142,16 +142,21 @@ def kalenderdagresultaten(schema: list[dict], nu: datetime, kwartieren: list[dic
     asset_price = reference * eta_ontlaad
     result = []
     for index, (begin, end) in enumerate(((today, tomorrow), (tomorrow, after))):
+        dag = dict(datum=begin.date().isoformat(), dag_uren=(end.timestamp() - begin.timestamp()) / 3600)
         forecast_start = nu if index == 0 else begin
-        future = geplande_kasstroom(schema, forecast_start, end, prices, sell_prices)
+        try:
+            future = geplande_kasstroom(schema, forecast_start, end, prices, sell_prices)
+            soc_begin = soc_begin_vandaag if index == 0 else soc_op_tijd(schema, begin)
+            soc_end = soc_op_tijd(schema, end)
+        except ValueError as exc:
+            result.append(dict(**dag, reden=str(exc)))
+            continue
         realized = gerealiseerd if index == 0 else dict(kasstroom_eur=0, laadkosten_eur=0, ontlaadwaarde_eur=0)
-        soc_begin = soc_begin_vandaag if index == 0 else soc_op_tijd(schema, begin)
-        soc_end = soc_op_tijd(schema, end)
         inventory_kwh = (soc_end - soc_begin) / 100 * capaciteit_kwh
         inventory_value = inventory_kwh * asset_price
         cash = realized["kasstroom_eur"] + future["kasstroom_eur"]
         result.append(dict(
-            datum=begin.date().isoformat(), dag_uren=(end.timestamp()-begin.timestamp())/3600,
+            **dag,
             winst_eur=cash+inventory_value, kasstroom_eur=cash,
             gerealiseerde_kasstroom_eur=realized["kasstroom_eur"], verwachte_kasstroom_eur=future["kasstroom_eur"],
             laadkosten_eur=realized["laadkosten_eur"]+future["laadkosten_eur"],

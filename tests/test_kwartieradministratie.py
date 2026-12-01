@@ -5,8 +5,9 @@ from __future__ import annotations
 import sqlite3
 import sys
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -449,3 +450,59 @@ def test_overzicht_aggregeert_dagwinst_uit_tabel(tmp_path: Path) -> None:
     assert overzicht["complete_kwartieren"] == 2
     assert overzicht["dagresultaten"][0]["netto_eur"] == pytest.approx(0.1)
     assert overzicht["dagresultaten"][0]["cumulatief_eur"] == pytest.approx(1.6)
+
+
+@pytest.mark.parametrize(("date", "quarter_count"), [("2026-03-29", 92), ("2026-10-25", 100)])
+def test_dagoverzicht_volgt_lokale_middernacht_en_bewaart_cumulatieve_basis(
+    tmp_path: Path, date: str, quarter_count: int,
+) -> None:
+    ledger, _, ledger_path = _maak_ledger(tmp_path)
+    dag = datetime.fromisoformat(date).replace(tzinfo=ZoneInfo("Europe/Amsterdam"))
+    begin = int(dag.timestamp())
+    volgende_dag = begin + quarter_count * KWARTIER_SECONDEN
+    rijen = [(begin - 900, 0.50, "complete", "zonneplan")]
+    rijen += [
+        (start, 0.01, "complete", "mega") for start in range(begin, volgende_dag, KWARTIER_SECONDEN)
+    ]
+    rijen += [(volgende_dag, 0.02, "complete", "mega"), (volgende_dag + 900, None, "pending", "mega")]
+    with sqlite3.connect(ledger_path) as database:
+        database.execute(
+            "INSERT INTO ledger_meta(key, value, updated_at) VALUES ('legacy_net_result_eur', '1.5', ?)",
+            (begin,),
+        )
+        database.executemany(
+            "INSERT INTO zendure_quarters(quarter_start, quarter_end, net_result_eur, status, price_source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(start, start + 900, net, status, source, start) for start, net, status, source in rijen],
+        )
+
+    volledig, lopend = ledger.overzicht(now_ts=volgende_dag + 1800, days=2)["dagresultaten"]
+    assert volledig["start"] == dag.isoformat()
+    assert volledig["kwartieren"] == quarter_count
+    assert volledig["netto_eur"] == pytest.approx(quarter_count * 0.01)
+    assert volledig["cumulatief_eur"] == pytest.approx(2.0 + quarter_count * 0.01)
+    assert lopend["kwartieren"] == 1
+    assert lopend["netto_eur"] == 0.02
+    assert lopend["cumulatief_eur"] == pytest.approx(2.02 + quarter_count * 0.01)
+
+
+def test_dagoverzicht_publiceert_geen_fictieve_dagen_en_steunt_90_dagen_standaard(tmp_path: Path) -> None:
+    ledger, _, ledger_path = _maak_ledger(tmp_path)
+    dag = datetime(2026, 12, 1, 0, tzinfo=ZoneInfo("Europe/Amsterdam"))
+    begin = int((dag - timedelta(days=89)).timestamp())
+    vandaag = int(dag.timestamp())
+    with sqlite3.connect(ledger_path) as database:
+        database.executemany(
+            "INSERT INTO zendure_quarters(quarter_start, quarter_end, net_result_eur, status, updated_at) "
+            "VALUES (?, ?, ?, 'complete', ?)",
+            [(start, start + 900, net, start) for start, net in [(begin - 900, 0.25), (begin, 0), (vandaag, 0.10)]],
+        )
+
+    resultaat = ledger.overzicht(now_ts=vandaag + 900)
+    assert [rij["start"][:10] for rij in resultaat["dagresultaten"]] == ["2026-09-03", "2026-12-01"]
+    assert resultaat["dagresultaten"][0]["netto_eur"] == 0
+    assert resultaat["dagresultaten"][0]["cumulatief_eur"] == 0.25
+    assert resultaat["dagresultaten"][1]["cumulatief_eur"] == 0.35
+    langer = ledger.overzicht(now_ts=vandaag + 900, days=365)["dagresultaten"]
+    assert len(langer) == 3
+    assert langer[-1]["cumulatief_eur"] == resultaat["dagresultaten"][-1]["cumulatief_eur"]

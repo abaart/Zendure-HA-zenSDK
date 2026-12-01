@@ -291,7 +291,7 @@ class TestDPBasis:
         2400 * eta. De SoC-daling is wel groter dan 2.4 kWh door ontlaadverlies.
         """
         schema = los_dp_op(
-            maak_slots([0.50]),
+            maak_slots([0.50, 0.10]),
             maak_accu(huidig_kwh=4.0, max_kwh=5.0, eta=0.90, max_ontlaad_w=2400),
         )
 
@@ -339,7 +339,7 @@ class TestDPBasis:
         Een ontlaadslot krijgt alleen stop_soc_pct als het volgende slot niet ontlaadt.
         """
         schema = los_dp_op(
-            maak_slots([1.00, 0.95]),
+            maak_slots([1.00, 0.95, 0.15]),
             maak_accu(huidig_kwh=2.4, max_laad_w=0.0, max_ontlaad_w=600),
             plateau_spreiding=False,
             warmte_penalty_laden_factor=0.0,
@@ -348,7 +348,7 @@ class TestDPBasis:
             lage_soc_verblijf_penalty_factor=0.0,
         )
 
-        assert [slot["actie"] for slot in schema] == ["ontladen", "ontladen"]
+        assert acties(schema) == ["ontladen", "ontladen", "rust"]
         assert schema[0]["stop_soc_pct"] is None
         assert schema[0]["stop_soc_richting"] == "geen"
         assert schema[1]["stop_soc_pct"] == pytest.approx(schema[1]["soc_na_pct"])
@@ -638,7 +638,7 @@ class TestMinimaleSpread:
         verwijderen van dubbele SoC-bestemmingen moet daarom 100 W behouden.
         """
         schema = los_dp_op(
-            maak_slots([prijs]),
+            maak_slots([prijs, 0.01]),
             maak_accu(huidig_kwh=huidig_kwh),
             plateau_spreiding=False,
             warmte_penalty_laden_factor=0.0,
@@ -807,7 +807,7 @@ class TestMinimaleSpread:
 
         schema = los_dp_op(
             slots,
-            maak_accu(huidig_kwh=0.0),
+            maak_accu(huidig_kwh=0.0, max_laad_w=0),
             plateau_spreiding=False,
             batterij_temp_start_c=30.0,
             warmte_afkoeling_halveringstijd_h=0.05,
@@ -1102,7 +1102,9 @@ class TestMinimaleSpread:
 class TestDeratingEffect:
     def test_kou_vervroegt_laden_en_scheidt_opdracht_van_ac_opname(self):
         accu = maak_accu(huidig_kwh=0.02, max_kwh=5, eta=0.95, max_laad_w=3000)
-        slots = maak_slots([0.10, 0.01, 0.50], duur_h=0.25)
+        # €0,30 is te duur om alleen voor de eindvoorraad te laden, maar
+        # loont voor de verkoop tegen €0,50 als de koude accu eerder moet starten.
+        slots = maak_slots([0.30, 0.01, 0.50], duur_h=0.25)
         opties = dict(
             volledige_slots=True,
             warmte_penalty_laden_factor=0,
@@ -1155,8 +1157,10 @@ class TestDeratingEffect:
 class TestExactMaxOntlaadvermogen:
     @staticmethod
     def bereken(prijzen, *, start_kwh=4.25, maximum_w=2400, duur_h=0.25, **kwargs):
+        # Een lager geprijsd vervolguur maakt de geteste slots echte verkoopkansen
+        # tegenover de eindvoorraad. Alleen de gevraagde intervallen worden getoetst.
         return los_dp_op(
-            maak_slots(prijzen, duur_h=duur_h),
+            maak_slots([*prijzen, 0.10], duur_h=duur_h),
             maak_accu(huidig_kwh=start_kwh, max_kwh=5.178,
                      eta=0.927, max_ontlaad_w=maximum_w),
             warmte_penalty_laden_factor=0,
@@ -1164,7 +1168,7 @@ class TestExactMaxOntlaadvermogen:
             hoge_soc_verblijf_penalty_factor=0,
             lage_soc_verblijf_penalty_factor=0,
             **kwargs,
-        )
+        )[:len(prijzen)]
 
     @pytest.mark.parametrize("maximum_w", [2400, 2300])
     def test_maximum_behoudt_extra_energie_binnen_hetzelfde_gridvak(self, maximum_w):
@@ -1214,7 +1218,7 @@ class TestExactMaxOntlaadvermogen:
         assert schema[1]["verwacht_vermogen_w"] < 2400
 
     def test_hogere_toekomstige_prijs_kan_maximum_uitstellen(self):
-        schema = self.bereken([0.01, 1.0], start_kwh=0.65,
+        schema = self.bereken([0.49, 1.0], start_kwh=0.65,
                               plateau_spreiding=False, standby_verbruik_w=0)
         assert schema[0]["actie"] == "rust"
         assert schema[1]["vermogen_w"] == 2400
@@ -1611,3 +1615,80 @@ class TestVolledigeSlots:
         accu.huidig_kwh = 0.01
         corrigeer_actief_slot_vermogen(schema, accu, _T0 + timedelta(minutes=14))
         assert schema[0] == voor
+
+
+class TestTerminaleRestwaarde:
+    @pytest.mark.parametrize(
+        ("volledige_slots", "plateau_spreiding", "thermisch"),
+        [(True, False, False), (True, False, True), (False, True, True)],
+    )
+    def test_ongeprijsde_horizonuitloop_put_accu_niet_kunstmatig_uit(
+        self, volledige_slots, plateau_spreiding, thermisch,
+    ):
+        publicatie, prognose = maak_slots([0.30, 0.10])
+        prognose["prijs_is_forecast"] = True
+        publicatie.update(buy_price=0.40, sell_price=0.20)
+        accu = maak_accu(huidig_kwh=1.2, eta=0.9, max_laad_w=0)
+        schema = los_dp_op(
+            [publicatie, prognose], accu,
+            volledige_slots=volledige_slots,
+            plateau_spreiding=plateau_spreiding,
+            batterij_temp_start_c=25 if thermisch else None,
+            warmte_penalty_ontladen_factor=0,
+            standby_verbruik_w=0,
+        )
+        assert acties(schema) == ["rust", "rust"]
+        assert totale_winst(schema) == 0
+        assert schema[-1]["soc_na_kwh"] == pytest.approx(1.2)
+        assert schema[-1]["terminale_restwaarde_eur_per_dc_kwh"] == pytest.approx(0.27)
+        assert schema[-1]["terminale_restwaarde_basis_uren"] == 1
+        assert schema[-1]["terminale_restwaarde_eur"] == pytest.approx(0.324)
+
+    def test_gewogen_middenprijs_gebruikt_24_fysieke_uren_en_tarieven(self):
+        slots = []
+        volgende_start = _T0
+        for duur, koop, verkoop, bron in [
+            (10, 1.10, 0.90, {}),
+            (20, 0.40, 0.20, {"prijs_is_forecast": False}),
+            (1, 5.0, 5.0, {"prijs_is_forecast": True}),
+            (1, 4.0, 4.0, {"prijs_is_fallback": True}),
+        ]:
+            einde = volgende_start + timedelta(hours=duur)
+            slots.append(dict(start=volgende_start, end=einde, duration_h=duur,
+                              price=koop, buy_price=koop, sell_price=verkoop, **bron))
+            volgende_start = einde
+
+        schema = los_dp_op(
+            slots, maak_accu(huidig_kwh=1.2, eta=0.9, max_laad_w=0, max_ontlaad_w=0),
+            standby_verbruik_w=0,
+        )
+        # Het eerste officiële slot telt na het afkappen slechts vier uur mee.
+        assert schema[-1]["terminale_restwaarde_basis_uren"] == 24
+        assert schema[-1]["terminale_restwaarde_eur_per_dc_kwh"] == pytest.approx(0.375)
+        assert schema[-1]["terminale_restwaarde_eur"] == pytest.approx(0.45)
+
+    def test_zonder_gepubliceerde_prijs_is_er_geen_restwaarde(self):
+        slots = maak_slots([0.50])
+        slots[0]["prijs_is_forecast"] = True
+        schema = los_dp_op(
+            slots, maak_accu(huidig_kwh=1.2, max_laad_w=0),
+            plateau_spreiding=False, standby_verbruik_w=0,
+        )
+        assert schema[0]["actie"] == "ontladen"
+        assert schema[0]["terminale_restwaarde_basis_uren"] == 0
+        assert schema[0]["terminale_restwaarde_eur_per_dc_kwh"] == 0
+        assert schema[0]["terminale_restwaarde_eur"] == 0
+
+    def test_vlak_gepubliceerd_koop_en_verkooptarief_behoudt_voorraad(self):
+        slots = maak_slots([0.45], duur_h=0.25)
+        schema = los_dp_op(
+            slots, maak_accu(huidig_kwh=1.2, eta=0.9),
+            volledige_slots=True,
+            warmte_penalty_laden_factor=0,
+            warmte_penalty_ontladen_factor=0,
+            standby_verbruik_w=0,
+        )
+        assert schema[0]["actie"] == "rust"
+        assert schema[0]["terminale_restwaarde_basis_uren"] == 0.25
+        assert schema[0]["terminale_restwaarde_eur_per_dc_kwh"] == pytest.approx(0.405)
+        assert schema[0]["terminale_restwaarde_eur"] == pytest.approx(0.486)

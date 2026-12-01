@@ -152,7 +152,13 @@ def test_publication_keeps_current_command_and_discards_a_late_calculation(monke
             return stamp.astimezone(tz) if tz else stamp
     monkeypatch.setattr(module,'datetime',Clock)
     current=slot(now.replace(minute=0),now.replace(minute=15),'laden',600)
-    states={'sensor.dynamisch_handelsstrategie':{'state':'1','attributes':{'slots':[current]}}}
+    entities = (
+        'sensor.dynamisch_handelsstrategie',
+        module.ECONOMISCHE_STRATEGIE_ENTITY,
+        module.NA_SALDERING_STRATEGIE_ENTITY,
+    )
+    states = {entity: {'state': '1', 'attributes': {'oude_voorspelstatus': 'verouderd'}} for entity in entities}
+    states[entities[0]]['attributes']['slots'] = [current]
     app=_maak_app(states=states)
     app._berekening_generatie=1
     app._herberekening_gepland=False
@@ -175,9 +181,11 @@ def test_publication_keeps_current_command_and_discards_a_late_calculation(monke
         return [s]
     monkeypatch.setattr(module,'los_dp_op',optimizer)
     published=[]
-    def publish(entity,state,attributes):
+    def publish(entity, state, attributes, replace=False):
         published.append(entity)
-        states[entity]={'state':state,'attributes':attributes}
+        if not replace:
+            attributes = {**states[entity]['attributes'], **attributes}
+        states[entity] = {'state': state, 'attributes': attributes}
     app.set_state=publish
     if cross_boundary:
         with pytest.raises(module.StrategieBerekeningGeannuleerd):
@@ -186,6 +194,13 @@ def test_publication_keeps_current_command_and_discards_a_late_calculation(monke
         assert app._herberekening_gepland is True
     else:
         app._bereken_strategie_impl({},1)
+        assert set(published) == set(entities)
+        for entity in entities:
+            attrs = states[entity]['attributes']
+            assert 'oude_voorspelstatus' not in attrs
+            assert attrs['friendly_name']
+            assert attrs['unit_of_measurement'] == 'EUR'
+            assert attrs['device_class'] == 'monetary'
         a=states['sensor.dynamisch_handelsstrategie']['attributes']
         assert a['planning_geldig_vanaf']==boundary.isoformat()
         assert a['slots'][0]['actie']=='laden' and a['slots'][0]['vermogen_w']==600

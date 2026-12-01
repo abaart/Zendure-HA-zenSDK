@@ -617,9 +617,13 @@ class KwartierLedger:
         )
         return True
 
-    def overzicht(self, *, now_ts: int | None = None, days: int = 30) -> dict[str, Any]:
+    def overzicht(self, *, now_ts: int | None = None, days: int = 90) -> dict[str, Any]:
         nu = int(now_ts if now_ts is not None else time.time())
-        vanaf = nu - max(1, days) * 86400
+        vandaag = datetime.fromtimestamp(nu, self.timezone).replace(
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+        vanaf = int((vandaag - timedelta(days=max(1, days) - 1)).timestamp())
+        tot = kwartier_start_utc(nu)
         with closing(self._open_ledger()) as verbinding:
             meta = {
                 str(rij["key"]): str(rij["value"])
@@ -643,7 +647,7 @@ class KwartierLedger:
             ).fetchone()
             pending = verbinding.execute(
                 "SELECT COUNT(*) FROM zendure_quarters WHERE status != 'complete' AND quarter_end <= ?",
-                (kwartier_start_utc(nu),),
+                (tot,),
             ).fetchone()[0]
             oudere_netto = verbinding.execute(
                 """
@@ -658,10 +662,10 @@ class KwartierLedger:
                     """
                     SELECT quarter_start, import_cost_eur, export_revenue_eur, net_result_eur
                     FROM zendure_quarters
-                    WHERE status = 'complete' AND quarter_start >= ?
+                    WHERE status = 'complete' AND quarter_start >= ? AND quarter_start < ?
                     ORDER BY quarter_start
                     """,
-                    (vanaf,),
+                    (vanaf, tot),
                 )
             )
 
@@ -669,7 +673,10 @@ class KwartierLedger:
         legacy_export = float(meta.get("legacy_export_revenue_eur", 0.0))
         legacy_net = float(meta.get("legacy_net_result_eur", 0.0))
         per_dag: dict[str, dict[str, float]] = defaultdict(
-            lambda: {"importkosten_eur": 0.0, "exportopbrengst_eur": 0.0, "netto_eur": 0.0}
+            lambda: {
+                "importkosten_eur": 0.0, "exportopbrengst_eur": 0.0,
+                "netto_eur": 0.0, "kwartieren": 0,
+            }
         )
         for rij in recente_rijen:
             lokale_datum = datetime.fromtimestamp(
@@ -679,6 +686,7 @@ class KwartierLedger:
             dag["importkosten_eur"] += float(rij["import_cost_eur"] or 0.0)
             dag["exportopbrengst_eur"] += float(rij["export_revenue_eur"] or 0.0)
             dag["netto_eur"] += float(rij["net_result_eur"] or 0.0)
+            dag["kwartieren"] += 1
 
         cumulatief = legacy_net + float(oudere_netto or 0.0)
         dagresultaten = []
@@ -693,6 +701,7 @@ class KwartierLedger:
                     "exportopbrengst_eur": round(waarden["exportopbrengst_eur"], 4),
                     "netto_eur": round(waarden["netto_eur"], 4),
                     "cumulatief_eur": round(cumulatief, 4),
+                    "kwartieren": waarden["kwartieren"],
                 }
             )
 
@@ -750,7 +759,7 @@ class ZendureKwartieradministratie(hass.Hass):
 
         self._price_entity = self.args["price_entity"]
         self._backfill_days = int(self.args.get("backfill_days", 10))
-        self._dashboard_days = int(self.args.get("dashboard_days", 30))
+        self._dashboard_days = int(self.args.get("dashboard_days", 90))
         self._settlement_delay = int(self.args.get("settlement_delay_seconds", 90))
         self._status_entity = self.args.get(
             "status_entity", "sensor.zendure_2400_ac_kwartieradministratie"

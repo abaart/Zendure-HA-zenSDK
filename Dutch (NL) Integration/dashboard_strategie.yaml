@@ -60,21 +60,18 @@ views:
                 vertical: false
           - type: conditional
             conditions:
-              - entity: sensor.wattwanneer_forecast_status
-                state_not: ok
+              - condition: state
+                entity: sensor.dynamisch_handelsstrategie
+                state: geen_data
             card:
               type: markdown
               content: >-
-                <ha-alert alert-type="error">
-                  <h2>WattWanneer-forecast of prijsopslag niet in orde</h2>
-                  <p><strong>De 72-uursstrategie gebruikt waar mogelijk de laatste geldige SQLite-cache en voor overige uren de 24-uursgemiddelde fallback.</strong></p>
-                  <p><strong>Fout:</strong> {{ state_attr('sensor.wattwanneer_forecast_status', 'fout') or 'Nog geen succesvolle ophaalpoging.' }}</p>
-                  <p><strong>Laatste poging:</strong> {{ state_attr('sensor.wattwanneer_forecast_status', 'laatste_poging') or 'nog niet' }}<br>
-                  <strong>Volgende poging:</strong> {{ state_attr('sensor.wattwanneer_forecast_status', 'volgende_poging') or 'bij de volgende strategieberekening' }}</p>
+                <ha-alert alert-type="warning">
+                  Voor het volgende planningskwartier is geen gepubliceerde prijs beschikbaar.
+                  Controleer de ingestelde prijssensor.
                 </ha-alert>
             grid_options:
               columns: full
-              rows: 4
           - type: custom:apexcharts-card
             cache: false
             update_delay: 2s
@@ -82,7 +79,7 @@ views:
               show: true
               show_states: true
               title: Geplande SoC — gekozen versus economisch
-            graph_span: 78h
+            graph_span: 49h
             span:
               start: hour
             now:
@@ -472,7 +469,7 @@ views:
               show: true
               show_states: false
               title: Geplande acties — gekozen versus economisch
-            graph_span: 78h
+            graph_span: 49h
             span:
               start: hour
             now:
@@ -570,7 +567,7 @@ views:
               show: true
               show_states: false
               title: Verwachte prijs+RTE-winst per slot
-            graph_span: 78h
+            graph_span: 49h
             span:
               start: hour
             now:
@@ -765,7 +762,7 @@ views:
               show: true
               show_states: false
               title: Temperatuur over planning
-            graph_span: 78h
+            graph_span: 49h
             span:
               start: hour
             now:
@@ -902,7 +899,7 @@ views:
               show: true
               show_states: false
               title: Straf per slot
-            graph_span: 78h
+            graph_span: 49h
             span:
               start: hour
             now:
@@ -1769,7 +1766,7 @@ views:
           - type: entities
             entities:
               - entity: sensor.dynamisch_handelsstrategie
-                name: Verwachte winst (horizon)
+                name: Verwachte kasstroom van de acties
                 icon: mdi:cash-plus
               - entity: sensor.dynamisch_handelsstrategie_berekening_duur
                 name: Laatste berekening duur
@@ -1851,19 +1848,24 @@ views:
                 icon: mdi:timeline-clock-outline
               - type: attribute
                 entity: sensor.dynamisch_handelsstrategie
-                attribute: uurprijs_slots
-                name: Geschatte uurprijzen in planning
-                icon: mdi:clock-outline
-              - type: attribute
-                entity: sensor.dynamisch_handelsstrategie
-                attribute: fallback_prijs_ct
-                name: Geschatte prijs (ct/kWh)
-                icon: mdi:chart-bell-curve-cumulative
+                attribute: strategie_einde
+                name: Einde van het plan
+                icon: mdi:calendar-end
               - type: attribute
                 entity: sensor.dynamisch_handelsstrategie
                 attribute: planning_horizon_h
                 name: Planninghorizon (uur)
                 icon: mdi:timeline-clock-outline
+              - type: attribute
+                entity: sensor.dynamisch_handelsstrategie
+                attribute: terminale_restwaarde_eur
+                name: Geschatte waarde van de eindvoorraad (€)
+                icon: mdi:battery-check-outline
+              - type: attribute
+                entity: sensor.dynamisch_handelsstrategie
+                attribute: terminale_restwaarde_eur_per_dc_kwh
+                name: Waarde per bruikbare kWh in de accu (€)
+                icon: mdi:cash
               - type: attribute
                 entity: sensor.dynamisch_handelsstrategie
                 attribute: bijgewerkt

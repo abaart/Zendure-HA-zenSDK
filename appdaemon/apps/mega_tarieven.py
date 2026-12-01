@@ -48,11 +48,16 @@ class MegaTarieven(hass.Hass):
         attrs = bron.get("attributes", {})
         vandaag, morgen = {}, {}
         for reeks in ("raw_today", "raw_tomorrow"):
+            if reeks == "raw_tomorrow" and attrs.get("tomorrow_valid") is False:
+                continue
             for regel in attrs.get(reeks) or []:
                 try:
                     start = datetime.fromisoformat(regel["start"])
                     einde = datetime.fromisoformat(regel["end"])
-                    spot = float(regel["value"])
+                    waarde = regel["value"]
+                    if isinstance(waarde, bool):
+                        continue
+                    spot = float(waarde)
                 except (KeyError, TypeError, ValueError):
                     continue
                 if start.tzinfo is None or einde.tzinfo is None or not math.isfinite(spot):
@@ -96,10 +101,14 @@ class MegaTarieven(hass.Hass):
                 slots = []
                 for t in sorted(kwartieren):
                     regel = kwartieren[t]
-                    slot = {"start": regel["start"], "value": regel[veld]}
+                    tarieven = {"value": regel[veld]}
                     if entity == AFNAME:
-                        slot.update(spot=regel["spot"], sell_price=regel["sell_price"])
-                    slots.append(slot)
+                        tarieven.update(spot=regel["spot"], sell_price=regel["sell_price"])
+                    # AppDaemon 4.5.13 verwijdert numerieke nullen doordat 0.0 == False.
+                    slots.append({
+                        "start": regel["start"],
+                        **{naam: "0.0" if prijs == 0 else prijs for naam, prijs in tarieven.items()},
+                    })
                 attributen[reeks] = slots
             if entity == AFNAME:
                 attributen["mega_voorwaarden"] = self._voorwaarden

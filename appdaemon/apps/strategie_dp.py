@@ -84,7 +84,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 
@@ -431,6 +431,40 @@ def corrigeer_actief_slot_vermogen(
 
 # ── DYNAMIC PROGRAMMING ───────────────────────────────────────────────────────
 
+def _terminale_restwaarde(
+    slots: list[dict[str, Any]], eta_ontlaad: float
+) -> tuple[float, float]:
+    """Waardeer bruikbare DC-energie tegen alleen al gepubliceerde tarieven."""
+    def tijdstip(waarde: datetime | str) -> datetime:
+        if isinstance(waarde, str):
+            waarde = datetime.fromisoformat(waarde.replace("Z", "+00:00"))
+        if waarde.tzinfo is None:
+            return waarde.replace(tzinfo=timezone.utc)
+        return waarde.astimezone(timezone.utc)
+
+    gepubliceerd: list[tuple[datetime, datetime, float]] = []
+    for slot in slots:
+        if slot.get("prijs_is_forecast") or slot.get("prijs_is_fallback"):
+            continue
+        begin, einde = tijdstip(slot["start"]), tijdstip(slot["end"])
+        prijs = float(slot["price"])
+        koop = float(slot.get("buy_price", prijs))
+        verkoop = float(slot.get("sell_price", prijs))
+        if begin < einde and math.isfinite(koop) and math.isfinite(verkoop):
+            gepubliceerd.append((begin, einde, (koop + verkoop) / 2))
+    if not gepubliceerd:
+        return 0.0, 0.0
+
+    grens = max(einde for _, einde, _ in gepubliceerd) - timedelta(hours=24)
+    totaal_uren = 0.0
+    gewogen_eur = 0.0
+    for begin, einde, middenprijs in gepubliceerd:
+        uren = max(0.0, (einde - max(begin, grens)).total_seconds() / 3600)
+        totaal_uren += uren
+        gewogen_eur += uren * middenprijs
+    return gewogen_eur / totaal_uren * eta_ontlaad, totaal_uren
+
+
 def los_dp_op(
     slots: list[dict[str, Any]],
     accu: Accustatus,
@@ -467,13 +501,18 @@ def los_dp_op(
     We vullen een tabel V[t][s] met de maximale toekomstige winst vanuit
     tijdslot t bij SoC-niveau s. We werken van achter naar voor:
 
-        V[T][s] = 0  voor alle s  (na de horizon: geen verdere winst)
+        V[T][s] = bruikbare_kWh(s) × terminale_restwaarde_eur_per_dc_kwh
 
         V[t][s] = max(
             rust:      V[t+1][s],
             laden:    -kosten_van_net(t,s)  + V[t+1][s_na_laden],
             ontladen: +opbrengst_naar_net(t,s) + V[t+1][s_na_ontladen],
         )
+
+    De restwaarde gebruikt de tijdgewogen middenprijs van inkoop en verkoop in
+    de laatste maximaal 24 uur gepubliceerde prijzen, maal het ontlaadrendement.
+    Forecasts en fallbackprijzen tellen niet mee. Zonder gepubliceerde tarieven
+    blijft de restwaarde nul.
 
     Tegelijk slaan we in P[t][s] de optimale actie, vermogensopdracht en
     volgende SoC-index op.
@@ -545,6 +584,9 @@ def los_dp_op(
                                  de prijs voor respectievelijk laden en ontladen.
                                  'koude_laadlimieten_w' geeft optioneel het verwachte
                                  AC-plafond per omvormer voor het hele slot.
+                                 Of een tarief gepubliceerd is, volgt uit
+                                 'prijs_is_forecast' en 'prijs_is_fallback'. Een slot zonder
+                                 deze markeringen geldt als gepubliceerd.
         accu:                    Accustatus snapshot
         min_spread_ct_per_kwh:   Minimale brutosspread (ct/kWh) om te handelen
         plateau_drempel_ct:      Max prijsverschil (ct/kWh) binnen een plateau (standaard 2 ct)
@@ -583,7 +625,8 @@ def los_dp_op(
         Als het thermisch model actief is, bevat elk slot ook batterij_temp_voor_c,
         batterij_temp_na_c, buiten_temp_c, overtemp_penalty_eur, temp_limiet_c,
         temp_limiet_hoge_soc_c, temp_limiet_lage_soc_c, temp_penalty_soc_factor
-        en temp_limiet_actief.
+        en temp_limiet_actief. Het laatste slot bevat de terminale restwaarde
+        (€/DC-kWh, basisuren en euro), apart van winst_eur.
     """
     n = len(slots)
     if n == 0:
@@ -991,11 +1034,17 @@ def los_dp_op(
 
     # V[t][s][q]: maximale toekomstige winst (€) vanuit slot t, SoC-index s
     # en temperatuur-index q. Zonder thermisch model heeft q precies één waarde.
-    # Terminale waarde (na de horizon) = 0.
-    # Resterende energie heeft een onbekende toekomstige waarde. Door 0 te gebruiken
-    # zijn we conservatief: we plannen alleen op wat we zeker kunnen verdienen.
-    V = [[[0.0] * n_temp for _ in range(n_soc + 1)] for _ in range(n + 1)]
+    restwaarde_per_kwh, restwaarde_basis_uren = _terminale_restwaarde(slots, eta_ontlaad)
+
+    def waarde_eindvoorraad(soc_kwh: float) -> float:
+        return max(0.0, soc_kwh) * restwaarde_per_kwh
+
+    V = [[[0.0] * n_temp for _ in range(n_soc + 1)] for _ in range(n)]
+    V.append([[waarde_eindvoorraad(soc)] * n_temp for soc in soc_kwh_per_idx])
+
     def interpoleer_waarde(t_idx: int, soc_kwh: float, temp_idx: int) -> float:
+        if t_idx == n:
+            return waarde_eindvoorraad(soc_kwh)
         if soc_kwh <= grid_floor_kwh:
             return V[t_idx][0][temp_idx]
         if soc_kwh >= max_kwh:
@@ -1645,10 +1694,20 @@ def los_dp_op(
             s_r["temp_penalty_100_soc_factor"] = round(temp_penalty_100_soc_factor, 3)
             s_r["temp_limiet_actief"] = bool(overtemp_penalty > 0.0)
 
+    def voeg_terminale_restwaarde_toe() -> None:
+        # Plateau-spreiding kan het gerapporteerde eind-SoC nog wijzigen.
+        laatste_slot = resultaat[-1]
+        laatste_slot.update(
+            terminale_restwaarde_eur_per_dc_kwh=round(restwaarde_per_kwh, 6),
+            terminale_restwaarde_basis_uren=round(restwaarde_basis_uren, 6),
+            terminale_restwaarde_eur=round(waarde_eindvoorraad(laatste_slot["soc_na_kwh"]), 6),
+        )
+
     herbereken_modelvelden(resultaat)
 
     # Plateauverdeling kent de temperatuurafhankelijke vermogensopdrachten niet.
     if volledige_slots or not plateau_spreiding or any(koude_laadlimieten):
+        voeg_terminale_restwaarde_toe()
         return resultaat
 
     controleer_annulering()
@@ -1899,4 +1958,5 @@ def los_dp_op(
         i = cand_end
 
     herbereken_modelvelden(resultaat)
+    voeg_terminale_restwaarde_toe()
     return resultaat

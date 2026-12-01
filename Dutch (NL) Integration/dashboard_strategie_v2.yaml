@@ -1,0 +1,117 @@
+# Separate comparison dashboard: /zendure-strategie-v2/overzicht
+# Resource deployed by scripts/deploy_strategy_review.py. Original dashboard stays unchanged.
+title: Zendure strategie v2
+views:
+- title: Overzicht
+  path: overzicht
+  type: panel
+  cards:
+  - type: custom:zendure-strategy-review-card
+    mode: overview
+- title: Analyse
+  path: analyse
+  type: panel
+  cards:
+  - type: custom:zendure-strategy-review-card
+    mode: analysis
+- title: Instellingen
+  path: instellingen
+  type: panel
+  cards:
+  - type: custom:zendure-strategy-settings-card
+    groups:
+    - title: Prijzen en handelen
+      fields:
+      - entity: input_text.dynamisch_nordpool_sensor
+        name: Actieve prijssensor
+        unit: ''
+        help: Vul de entity ID van je prijsbron in, bijvoorbeeld sensor.mega_stroom_afnameprijs. De sensor moet gepubliceerde kwartierprijzen voor vandaag of morgen bevatten. Bij een gat in de prijzen stopt de planning bij het laatste aaneengesloten kwartier.
+      - entity: input_number.dynamisch_minimale_spread
+        name: Minimale spread
+        unit: ct/kWh
+        help: Extra marge per kWh bovenop het verlies door laden en ontladen. Bij 0 ct/kWh telt het rendementsverlies nog steeds mee.
+    - title: Vermogensgrenzen
+      fields:
+      - entity: input_number.dynamisch_minimum_vermogen_w
+        name: Minimum laad- en ontlaadvermogen
+        unit: W
+        help: Laagste vermogen dat de planning mag kiezen. Rust blijft mogelijk bij 0 W.
+      - entity: input_number.zendure_2400_ac_max_oplaadvermogen
+        name: Maximaal laadvermogen
+        unit: W
+        help: Bovengrens voor het laden van de batterij.
+      - entity: input_number.zendure_2400_ac_max_ontlaadvermogen
+        name: Maximaal ontlaadvermogen
+        unit: W
+        help: Bovengrens voor het ontladen van de batterij.
+    - title: Temperatuurgrenzen
+      fields:
+      - entity: input_number.dynamisch_max_temp_boven_80_soc
+        name: Temperatuurgrens bij hoge SoC
+        unit: °C
+        help: Gewenste temperatuurgrens wanneer de batterij boven 80% komt.
+      - entity: input_number.dynamisch_max_temp_onder_80_soc
+        name: Temperatuurgrens bij lage SoC
+        unit: °C
+        help: Gewenste temperatuurgrens wanneer de batterij onder 80% blijft.
+      - entity: input_number.dynamisch_temp_penalty_factor
+        name: Weging boven temperatuurgrens
+        unit: factor
+        help: Hoger geeft een zwaardere weging aan overschrijding van de temperatuurgrens. 0 schakelt deze weging
+          uit.
+      - entity: input_number.dynamisch_temp_penalty_100_soc_factor
+        name: Extra weging bij volle batterij
+        unit: factor
+        help: Vermenigvuldiging bij 100% SoC. 1 houdt de weging gelijk; 2 verdubbelt de weging.
+    - title: Warmtemodel
+      fields:
+      - entity: input_number.dynamisch_warmte_penalty_laden_factor
+        name: Warmteweging tijdens laden
+        unit: factor
+        help: Hoger geeft vaker de voorkeur aan lager laadvermogen.
+      - entity: input_number.dynamisch_warmte_penalty_ontladen_factor
+        name: Warmteweging tijdens ontladen
+        unit: factor
+        help: Hoger geeft vaker de voorkeur aan lager ontlaadvermogen.
+      - entity: input_number.dynamisch_warmte_afkoeling_halveringstijd_uren
+        name: Afkoelhalfwaardetijd
+        unit: uren
+        help: Tijd in rust waarin het temperatuurverschil tussen batterij en buitenlucht halveert.
+      - entity: input_number.dynamisch_warmte_stijging_laden_c_per_c2h
+        name: Opwarming tijdens laden
+        unit: °C / (C² × uur)
+        help: Voorspelde opwarming bij de laadsnelheid ten opzichte van de accucapaciteit. Hoger betekent meer opwarming.
+      - entity: input_number.dynamisch_warmte_stijging_ontladen_c_per_c2h
+        name: Opwarming tijdens ontladen
+        unit: °C / (C² × uur)
+        help: Voorspelde opwarming bij de ontlaadsnelheid ten opzichte van de accucapaciteit.
+    - title: Batterijreserve en verbruik
+      fields:
+      - entity: input_number.dynamisch_hoge_soc_verblijf_penalty_factor
+        name: Weging boven 90% batterij
+        unit: factor
+        help: Hoger ontmoedigt langdurig verblijf boven 90% SoC. De temperatuur telt mee.
+      - entity: input_number.dynamisch_lage_soc_verblijf_penalty_factor
+        name: Weging onder 10% batterij
+        unit: factor
+        help: Hoger geeft meer voorkeur aan het behouden van batterijreserve.
+      - entity: input_number.dynamisch_standby_verbruik_w
+        name: Standbyverbruik
+        unit: W
+        help: Intern batterijverbruik tijdens rust en ontladen, meegenomen in het verwachte batterijpercentage.
+    - title: Weerbronnen
+      fields:
+      - entity: input_text.dynamisch_buitentemperatuur_sensor
+        name: Sensor buitentemperatuur
+        unit: ''
+        help: Entity ID voor actuele en historische buitentemperatuur. Leeg gebruikt de bron uit de AppDaemon-configuratie.
+      - entity: input_text.dynamisch_weather_entity
+        name: Weersverwachting
+        unit: ''
+        help: Weather entity ID voor de voorspelde buitentemperatuur, bijvoorbeeld weather.openweathermap.
+    - title: Strategieadvies
+      fields:
+      - entity: input_number.dynamisch_advies_analyse_dagen
+        name: Analyseperiode
+        unit: dagen
+        help: Aantal dagen meetgeschiedenis voor het advies. Een langere periode dempt korte afwijkingen.

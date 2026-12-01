@@ -9,21 +9,16 @@ Deze fork behoudt een paar lokale wijzigingen ten opzichte van `Gielz1986/Zendur
 
 - `dynamisch_minimale_spread` gebruikt een absolute spread in `ct/kWh`, geen percentage. AppDaemon gebruikt 2 ct/kWh als de persistente Home Assistant-helper tijdelijk geen geldige waarde heeft.
 - `sensor.dynamisch_spread_indicatie`, `sensor.dynamisch_spread_indicatie_nom`, `sensor.dynamisch_spread_indicatie_morgen`, en `sensor.dynamisch_spread_indicatie_nom_morgen` berekenen spread met `(gemiddelde dure prijs - gemiddelde goedkope prijs) * 100`, zodat de sensorwaarde past bij `unit_of_measurement: "ct/kWh"`.
-- `appdaemon/apps/dynamisch_handelen.py` rekent 72 uur vooruit. Echte 15-minutenprijzen uit `raw_today` en `raw_tomorrow` houden voorrang; na het laatste bronkwartier gebruikt de strategie WattWanneer-uurprijzen die met overlappende `entsoe_day_ahead`-uren op de prijsbasis van de ingestelde Nordpool-sensor worden gekalibreerd. Ontbrekende uren krijgen een fallback op basis van het gemiddelde van maximaal de laatste 24 uur geldige bronkwartieren.
-- `appdaemon/apps/wattwanneer_forecast.py` bewaart de gesaneerde WattWanneer-forecast, iedere echte ophaalpoging, iedere succesvolle forecastsnapshot, Nordpool-kwartierprijsversies en de toegepaste prijsbasiskalibratie in `/share/zendure_kwartieren.sqlite`. Na succes haalt AppDaemon maximaal eens per 12 uur op; na een fout maximaal eens per 2 uur, ook over Home Assistant- en AppDaemon-herstarts heen.
+- `DynamischHandelen._haal_prijsslots()` levert aan `bereken_strategie()` de gepubliceerde 15-minutenprijzen vanaf het volgende kwartier. De prijzen komen uit `raw_today` en `raw_tomorrow` van de ingestelde prijssensor. Het plan eindigt bij het eerste ontbrekende kwartier. Vóór publicatie reikt het hoogstens tot het einde van vandaag en met de nieuwe veilingprijzen kan het tot het einde van morgen lopen. AppDaemon herberekent het plan elk uur en zodra de prijssensor nieuwe veilingprijzen krijgt.
+- `los_dp_op()` waardeert de resterende bruikbare batterijenergie aan het einde van het plan. Per DC-kWh gebruikt de optimizer het tijdgewogen gemiddelde van het midden tussen de koop- en verkoopprijs over maximaal de laatste 24 uur aan geplande kwartieren, vermenigvuldigd met het ontlaadrendement. De restwaarde telt mee bij de keuze van laad- en ontlaadacties. De verwachte opbrengst van de geplande acties staat afzonderlijk in de strategie.
 - `appdaemon/apps/kwartieradministratie.py` bewaart Zonneplan-kwartierprijzen en gemeten Zendure-import/export idempotent in `/share/zendure_kwartieren.sqlite`; de aparte SQL-sensoren tonen importkosten, exportopbrengst en netto handelsresultaat zonder afhankelijk te blijven van gepurgede kwartierhistorie.
 - `.DS_Store` bestanden worden genegeerd met `.gitignore`, zodat macOS metadata-bestanden buiten commits blijven.
 
 ### Historische prijsbrondata voor backtests
 
-De SQLite-database `/share/zendure_kwartieren.sqlite` bevat naast de bestaande `zendure_quarters`-administratie vier tabellen voor de prijsinputs van de strategie:
+De strategie gebruikt `kwartier_db_path` voor `/share/zendure_kwartieren.sqlite`, dezelfde database als de kwartieradministratie `zendure_quarters`. In `nordpool_quarter_price_history` neemt `observation_count` toe als de prijs gelijk blijft. Een gewijzigde prijs voor hetzelfde kwartier krijgt een nieuwe `price_version_id`. Gebruik de epoch-kolommen voor tijdsfilters en de `*_utc`- en `*_iso`-kolommen voor handmatige inspectie.
 
-- `wattwanneer_forecast_fetches`: één regel per uitgevoerde HTTP-poging, met starttijd, eindtijd, status, foutmelding en aantal ontvangen forecastregels.
-- `wattwanneer_forecast_history`: alle prijsregels van iedere succesvolle fetch, gekoppeld via `fetch_id`. Iedere regel bevat de ophaaltijd, het voorspelde begin en einde van het uur, de oorspronkelijke lokale `datetime`, `price_eur_kwh`, `source` en `generated_at`. De p10- en p90-waarden worden niet opgeslagen.
-- `nordpool_quarter_price_history`: de geldige 15-minutenprijzen uit `raw_today` en `raw_tomorrow`. Een ongewijzigde prijs verhoogt `observation_count`; een gewijzigde prijs voor hetzelfde kwartier maakt een nieuwe `price_version_id`, zodat correcties bewaard blijven.
-- `wattwanneer_price_calibration_history`: de factor, EUR/kWh-opslag, maximale restfout en het aantal overlapuren dat een strategierun gebruikte om WattWanneer op de ingestelde Nordpool-sensor te kalibreren. `forecast_fetch_id` verwijst naar de gebruikte forecastsnapshot.
-
-De tabellen worden niet automatisch opgeschoond. Epoch-kolommen zijn geschikt voor tijdsfilters en indexen; de bijbehorende `*_utc` en `*_iso` kolommen maken handmatige inspectie leesbaar. Wanneer de forecast-, Nordpool- of kalibratiehistorie niet kan worden opgeslagen, publiceert `sensor.wattwanneer_forecast_status` de status `fout`, waardoor de rode dashboardmelding zichtbaar wordt.
+Bij bestaande installaties blijven de historische forecast- en kalibratietabellen beschikbaar voor terugonderzoek. De reguliere deploy kopieert de geselecteerde applicatie- en pakketbestanden. Het SQLite-bestand staat buiten die kopieeractie.
 
 ## Lokaal deployen naar Home Assistant
 
@@ -63,10 +58,9 @@ scripts/deploy_ha.sh
 
 `scripts/deploy_ha.sh` schrijft deze Home Assistant bestanden:
 
-- `/config/appdaemon/apps/apps.yaml`: vervangt alleen de top-level secties `dynamisch_handelen:` en `zendure_kwartieradministratie:` en laat andere AppDaemon apps in `apps.yaml` staan.
+- `/config/appdaemon/apps/apps.yaml`. Vervangt de sectie `dynamisch_handelen` en voegt `zendure_kwartieradministratie` toe als die nog ontbreekt. Andere AppDaemon-apps behouden hun configuratie.
 - `/config/appdaemon/apps/dynamisch_handelen.py`
 - `/config/appdaemon/apps/strategie_dp.py`
-- `/config/appdaemon/apps/wattwanneer_forecast.py`
 - `/config/appdaemon/apps/kwartieradministratie.py`
 - `/config/packages/zendure_gielz1986_nl.yaml`
 - `/config/packages/zendure_local_nl.yaml`
@@ -161,7 +155,7 @@ homeassistant:
 | `afwijkende_p1_sensor` | **bijvoorbeeld `sensor.eigen_P1`** – je eigen afwijkende P1 sensor toevoegen waarbij +watt afname is en -watt teruglevering (vul je hier je eigen sensor in dan is deze altijd leidend). [Ga naar WIKI](https://github.com/Gielz1986/Zendure-HA-zenSDK/wiki/Global-and-NL-%E2%80%90-P1-CT-meters-(API's))) voor afwijkende P1/CT API's. |  
 | `zendure_2400_ac_batterij_volgorde` | **bijvoorbeeld 1;5;3;4;2** – hiermee bepaal je zelf een afwijkende volgorde van de batterijen. De juiste volgorde bepaal je mede aan de hand van `sensor.zendure_2400_ac_batterij_serienummers` en de sticker op de batterij(en). Op deze manier zullen de batterijtemperaturen en het laadpercentage de juiste volgorde hebben zoals die van de batterij(en) in de stapel. | 
 | **Configuratie (Dynamisch)** |**Informatie**|  
-| `dynamisch_nordpool_sensor` | **bijvoorbeeld `sensor.nordpool_kwh_nl_eur_3_09_0`** – je eigen sensor van Nordpool (HACS) toevoegen. Wanneer je het Dynamisch Nordpool gedeelte in gebruik gaat nemen moet je voor dat je deze in gebruik neemt bij `dynamisch_handmatige_periode` en `dynamisch_handmatige_periode_morgen` even **unknown** weghalen. Hierna zal het dynamisch gedeelte werken. Alles wat in de forecast (morgen) gezet word zal overgenomen worden om 00:00 via de automatisering en verschijnen in vandaag. |  
+| `dynamisch_nordpool_sensor` | **Bijvoorbeeld `sensor.nordpool_kwh_nl_eur_3_09_0`**. Kies je eigen Nord Pool-prijssensor. Verwijder bij ingebruikname de waarde `unknown` uit `dynamisch_handmatige_periode` en `dynamisch_handmatige_periode_morgen`. De automatisering schuift handmatige periodes voor morgen om 00.00 uur door naar vandaag. |
 | `dynamisch_minimale_spread` | **Instellingsadvies: 2 ct/kWh** – extra marge boven op het al meegerekende round-trip rendementsverlies. Home Assistant bewaart de gekozen waarde bij herstarts; 0 ct/kWh blijft mogelijk. |
 | `dynamisch_minimum_vermogen_w` | Laagste laad- of ontlaadopdracht die de DP-strategie mag kiezen; rust met 0 W blijft altijd mogelijk. |
 | `dynamisch_15_minuten` | Vink dit aan wanneer je gebruik wilt maken van 15 minuten periodes.  |  
