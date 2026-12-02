@@ -66,8 +66,12 @@ import appdaemon.plugins.hass.hassapi as hass
 
 # strategie_dp.py staat in dezelfde apps-map; AppDaemon zet die map op sys.path.
 from strategie_dp import (
+    AANTAL_UNITS,
     Accustatus,
     DP_VERMOGEN_STAP_W,
+    RENDEMENT_VAST_VERLIES_W,
+    UNIT_MAX_LAAD_W,
+    UNIT_MAX_ONTLAAD_W,
     HOGE_SOC_VERBLIJF_PENALTY_FACTOR,
     LAGE_SOC_VERBLIJF_PENALTY_FACTOR,
     MINIMUM_VERMOGEN_W,
@@ -86,6 +90,7 @@ from strategie_dp import (
     bereken_laadvermogen_voor_aansturing,
     koude_laadlimiet_800_plus,
     los_dp_op,
+    rendement_overzicht,
     rond_vermogen_omhoog,
     verwacht_koud_laadvermogen,
 )
@@ -2454,6 +2459,7 @@ class DynamischHandelen(hass.Hass):
                 "eta_laad":            round(accu.eta_laad, 6),
                 "eta_ontlaad":         round(accu.eta_ontlaad, 6),
                 "omzettingsrendement_pct": round(accu.eta_laad * accu.eta_ontlaad * 100, 3),
+                "rendement_per_vermogen": rendement_overzicht(accu),
                 "min_spread_ct":       min_spread,
                 "warmte_penalty_laden_factor": warmte_penalty_laden_factor,
                 "warmte_penalty_ontladen_factor": warmte_penalty_ontladen_factor,
@@ -3249,6 +3255,20 @@ class DynamischHandelen(hass.Hass):
             "hw_max_pct": hw_max_bron,
         }
 
+        # Vast omzettingsverlies per actieve unit; 0 in apps.yaml geeft het
+        # oude constante rendement. Zie strategie_dp.RENDEMENT_VAST_VERLIES_W.
+        vast_verlies_laden_w = self._rendement_arg(
+            "rendement_vast_verlies_laden_w", RENDEMENT_VAST_VERLIES_W, minimum=0.0,
+        )
+        vast_verlies_ontladen_w = self._rendement_arg(
+            "rendement_vast_verlies_ontladen_w", RENDEMENT_VAST_VERLIES_W, minimum=0.0,
+        )
+        bronnen["rendement_per_vermogen"] = (
+            "vast_verlies_per_unit"
+            if vast_verlies_laden_w > 0 or vast_verlies_ontladen_w > 0
+            else "constant"
+        )
+
         return Accustatus(
             huidig_kwh    = stored_current,
             max_kwh       = stored_current + stored_ruimte,
@@ -3256,7 +3276,28 @@ class DynamischHandelen(hass.Hass):
             eta_ontlaad   = eta_ontlaad,
             max_laad_w    = max_laad_w,
             max_ontlaad_w = max_ontlaad_w,
+            vast_verlies_laden_w = vast_verlies_laden_w,
+            vast_verlies_ontladen_w = vast_verlies_ontladen_w,
+            unit_max_laad_w = self._rendement_arg(
+                "rendement_unit_max_laad_w", UNIT_MAX_LAAD_W, minimum=1.0,
+            ),
+            unit_max_ontlaad_w = self._rendement_arg(
+                "rendement_unit_max_ontlaad_w", UNIT_MAX_ONTLAAD_W, minimum=1.0,
+            ),
+            aantal_units = int(self._rendement_arg(
+                "rendement_aantal_units", AANTAL_UNITS, minimum=1.0,
+            )),
         ), hw_min_pct, hw_max_pct, bronnen
+
+    def _rendement_arg(self, naam: str, standaard: float, minimum: float) -> float:
+        """Leest een rendementsparameter uit apps.yaml; ongeldig geeft de standaard."""
+        try:
+            waarde = float(self.args.get(naam, standaard))
+        except (TypeError, ValueError):
+            return float(standaard)
+        if not math.isfinite(waarde) or waarde < minimum:
+            return float(standaard)
+        return waarde
 
     def _haal_minimale_spread(self) -> float:
         """

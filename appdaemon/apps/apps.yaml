@@ -4,6 +4,14 @@ dynamisch_handelen:
   plateau_spreiding: false
   default_buitentemperatuur_sensor: sensor.buienradar_temperature
   kwartier_db_path: /share/zendure_kwartieren.sqlite
+  # Vast omzettingsverlies per actieve SolarFlow 800 Plus (W), gemeten op
+  # 1 december 2026 aan één unit bij ±18 °C en 11–14 % SoC. Zet beide op 0 voor
+  # het oude constante rendement. Zie RENDEMENT_VAST_VERLIES_W in strategie_dp.py.
+  rendement_vast_verlies_laden_w: 14
+  rendement_vast_verlies_ontladen_w: 14
+  rendement_unit_max_laad_w: 1000
+  rendement_unit_max_ontlaad_w: 800
+  rendement_aantal_units: 3
 
 zendure_kwartieradministratie:
   module: kwartieradministratie

@@ -160,6 +160,32 @@ HOGE_SOC_VERBLIJF_PENALTY_FACTOR: float = 1.0
 LAGE_SOC_VERBLIJF_PENALTY_FACTOR: float = 0.8
 STANDBY_VERBRUIK_W: float = 5.0
 
+# Omzettingsrendement per vermogen (AC↔pack, per richting, per actieve unit):
+#   laden:    pack_W = η_prop × AC_W − vast_verlies_W
+#   ontladen: pack_W = AC_W / η_prop + vast_verlies_W
+# Bron: fysieke proef van 1 december 2026 aan één SolarFlow 800 Plus (Zendure 3),
+# ±18 °C, SoC 11–14 %, meetvensters van meestal ±5 s; zie
+# output/analysis/20261201-zendure-rendement.md. De laagste stabiele stappen
+# verloren 13,8–17,6 W bij 9–39 W AC ontladen en 12,3–15,4 W bij 29–57 W AC
+# laden; een gewogen lineaire fit gaf 13,6 W (bootstrap 11,9–15,6 W) voor
+# ontladen. Daarom ±14 W per actieve unit in beide richtingen. Eén unit, één
+# temperatuur, één avond: geen preciezere waarde dan dat. η_prop volgt niet uit
+# de proef maar uit het gemeten 24-uursrendement van het cluster, zodat het
+# rendement bij vol vermogen per unit gelijk blijft aan het oude constante
+# rendement. Vast verlies 0 W geeft exact het oude constante rendement.
+RENDEMENT_VAST_VERLIES_W: float = 14.0
+# Kleinste gemeten vermogen per unit; lagere vermogens krijgen dit rendement.
+RENDEMENT_MIN_UNIT_VERMOGEN_W: float = 10.0
+RENDEMENT_MINIMUM: float = 0.01
+# Effectieve limieten per SolarFlow 800 Plus volgens de proxy (chargeMaxLimit,
+# inverseMaxPower) en het aantal units in het cluster.
+UNIT_MAX_LAAD_W: float = 1000.0
+UNIT_MAX_ONTLAAD_W: float = 800.0
+AANTAL_UNITS: int = 3
+# De proxy accepteert bij een vaste opdracht tot 4 W tekort voordat hij een
+# extra unit inzet (MIN_ADDITIONAL_DEVICE_WATTS = 5 in Zendure-zenSDK-proxy).
+PROXY_EXTRA_UNIT_TOLERANTIE_W: float = 4.0
+
 # ── DATATYPE ──────────────────────────────────────────────────────────────────
 
 class StrategieBerekeningGeannuleerd(Exception):
@@ -180,9 +206,94 @@ class Accustatus:
     eta_ontlaad: float    # Gemeten DC→AC-rendement (0–1); fallback: √(RTE/100)
     max_laad_w: float     # Maximaal laadvermogen (W, van het net)
     max_ontlaad_w: float  # Maximaal ontlaadvermogen (W, naar het net)
+    # Vast omzettingsverlies per actieve unit (W); 0 = constant rendement.
+    vast_verlies_laden_w: float = 0.0
+    vast_verlies_ontladen_w: float = 0.0
+    unit_max_laad_w: float = UNIT_MAX_LAAD_W
+    unit_max_ontlaad_w: float = UNIT_MAX_ONTLAAD_W
+    aantal_units: int = AANTAL_UNITS
+
+    def eta_laad_bij(self, vermogen_w: float) -> float:
+        """AC→DC-rendement bij een AC-laadvermogen van het hele cluster."""
+        return rendement_bij_vermogen(
+            "laden", vermogen_w, self.eta_laad, self.vast_verlies_laden_w,
+            self.unit_max_laad_w, self.aantal_units,
+        )
+
+    def eta_ontlaad_bij(self, vermogen_w: float) -> float:
+        """DC→AC-rendement bij een AC-ontlaadvermogen van het hele cluster."""
+        return rendement_bij_vermogen(
+            "ontladen", vermogen_w, self.eta_ontlaad, self.vast_verlies_ontladen_w,
+            self.unit_max_ontlaad_w, self.aantal_units,
+        )
 
 
 # ── HULPFUNCTIES ──────────────────────────────────────────────────────────────
+
+def actieve_units(vermogen_w: float, unit_max_w: float, aantal_units: int) -> int:
+    """
+    Aantal units dat de proxy voor een vaste clusteropdracht inzet.
+
+    De proxy kiest het kleinste aantal units waarvan de limieten samen de
+    opdracht dekken, met PROXY_EXTRA_UNIT_TOLERANTIE_W speling. Gelijke units
+    zijn aangenomen; SoC-balancering kan andere units kiezen, niet meer units.
+    """
+    if vermogen_w <= 0 or unit_max_w <= 0 or aantal_units <= 0:
+        return 0
+    nodig_w = max(1.0, float(vermogen_w) - PROXY_EXTRA_UNIT_TOLERANTIE_W)
+    return max(1, min(int(aantal_units), math.ceil(nodig_w / unit_max_w - 1e-9)))
+
+
+def rendement_bij_vermogen(
+    richting: str,
+    vermogen_w: float,
+    eta_referentie: float,
+    vast_verlies_w: float,
+    unit_max_w: float,
+    aantal_units: int,
+) -> float:
+    """
+    Omzettingsrendement (0–1) bij een AC-clustervermogen.
+
+    Elk actieve unit verliest vast_verlies_w plus een evenredig deel. Het
+    evenredige rendement is zo gekozen dat een unit op unit_max_w precies
+    eta_referentie haalt (het gemeten 24-uursrendement). Bij een lineair
+    verliesmodel maakt de verdeling over de units niet uit, alleen het aantal.
+    Vermogen per unit wordt begrensd op RENDEMENT_MIN_UNIT_VERMOGEN_W en
+    unit_max_w, zodat de curve niet buiten het meetbereik extrapoleert.
+    """
+    units = actieve_units(vermogen_w, unit_max_w, aantal_units)
+    if vast_verlies_w <= 0 or eta_referentie <= 0 or units == 0:
+        return eta_referentie
+
+    per_unit_w = min(unit_max_w, max(RENDEMENT_MIN_UNIT_VERMOGEN_W, vermogen_w / units))
+    if richting == "laden":
+        eta_prop = min(1.0, eta_referentie + vast_verlies_w / unit_max_w)
+        eta = eta_prop - vast_verlies_w / per_unit_w
+    else:
+        pack_per_ac_w = max(1.0, 1.0 / eta_referentie - vast_verlies_w / unit_max_w)
+        eta = per_unit_w / (per_unit_w * pack_per_ac_w + vast_verlies_w)
+    return max(RENDEMENT_MINIMUM, min(eta_referentie, eta))
+
+
+def rendement_overzicht(accu: Accustatus) -> dict[str, Any]:
+    """Parameters en rendement per clustervermogen voor sensorattributen."""
+    return {
+        "vast_verlies_laden_w": accu.vast_verlies_laden_w,
+        "vast_verlies_ontladen_w": accu.vast_verlies_ontladen_w,
+        "unit_max_laad_w": accu.unit_max_laad_w,
+        "unit_max_ontlaad_w": accu.unit_max_ontlaad_w,
+        "aantal_units": accu.aantal_units,
+        "laden_pct": {
+            str(w): round(accu.eta_laad_bij(w) * 100, 1)
+            for w in (100, 250, 500, 1000, 2000, 3000)
+        },
+        "ontladen_pct": {
+            str(w): round(accu.eta_ontlaad_bij(w) * 100, 1)
+            for w in (100, 250, 500, 800, 1600, 2400)
+        },
+    }
+
 
 def bereken_derating(soc_kwh: float, max_kwh: float) -> float:
     """
@@ -1114,7 +1225,8 @@ def los_dp_op(
                 if stap_index % 16 == 0:
                     controleer_annulering()
                 werkelijk_w = min(koud_laadvermogen_per_t[t][vermogen_w], eff_laad_w)
-                energie_volledig = werkelijk_w / 1000.0 * duur_h * eta_laad
+                eta_laad_actie = accu.eta_laad_bij(werkelijk_w)
+                energie_volledig = werkelijk_w / 1000.0 * duur_h * eta_laad_actie
                 if volledige_slots and (
                     energie_volledig <= 0 or energie_volledig > ruimte_kwh + 1e-9
                 ):
@@ -1134,7 +1246,7 @@ def los_dp_op(
                 energie_naar_accu_q = (
                     energie_ideaal if volledige_slots else soc_kwh_per_idx[s_laden] - soc_kwh
                 )
-                energie_van_net = energie_naar_accu_q / eta_laad if eta_laad > 0 else 0.0
+                energie_van_net = energie_naar_accu_q / eta_laad_actie if eta_laad_actie > 0 else 0.0
                 kosten_laden = energie_van_net * (inkoop_prijs + spread_helft)
                 kosten_warmte = warmte_penalty_eur(
                     energie_naar_accu_q,
@@ -1166,7 +1278,8 @@ def los_dp_op(
                 if stap_index % 16 == 0:
                     controleer_annulering()
                 max_naar_net_kwh = float(vermogen_w) / 1000.0 * duur_h
-                max_uit_accu_kwh = max_naar_net_kwh / eta_ontlaad if eta_ontlaad > 0 else 0.0
+                eta_ontlaad_actie = accu.eta_ontlaad_bij(vermogen_w)
+                max_uit_accu_kwh = max_naar_net_kwh / eta_ontlaad_actie if eta_ontlaad_actie > 0 else 0.0
                 beschikbare_ontlaad_kwh = max(0.0, soc_kwh)
                 if volledige_slots and (
                     max_uit_accu_kwh <= 0
@@ -1188,7 +1301,7 @@ def los_dp_op(
                     energie_ideaal_uit if exact_maximum
                     else soc_kwh - soc_kwh_per_idx[s_ontladen]
                 )
-                energie_naar_net = energie_uit_accu_q * eta_ontlaad
+                energie_naar_net = energie_uit_accu_q * eta_ontlaad_actie
                 opbrengst_ontladen = energie_naar_net * (verkoop_prijs - spread_helft)
                 kosten_warmte = warmte_penalty_eur(
                     energie_uit_accu_q,
@@ -1361,20 +1474,22 @@ def los_dp_op(
                 controleer_annulering()
                 if actie == "laden":
                     verwacht_w = min(koud_laadvermogen_per_t[t][vermogen], cap)
-                    energie = verwacht_w / 1000.0 * duur * eta_laad
+                    eta_actie = accu.eta_laad_bij(verwacht_w)
+                    energie = verwacht_w / 1000.0 * duur * eta_actie
                     na = soc + energie
                     if energie <= 0 or na > max_kwh + 1e-9:
                         continue
                     prijs = float(slot.get("buy_price", slot["price"]))
-                    waarde = -energie / eta_laad * (prijs + spread_helft)
+                    waarde = -energie / eta_actie * (prijs + spread_helft)
                     factor = warmte_penalty_laden_factor
                 elif actie == "ontladen":
-                    energie = vermogen / 1000.0 * duur / eta_ontlaad if eta_ontlaad > 0 else 0.0
+                    eta_actie = accu.eta_ontlaad_bij(vermogen)
+                    energie = vermogen / 1000.0 * duur / eta_actie if eta_actie > 0 else 0.0
                     na = soc - energie - standby_verlies_kwh(duur)
                     if energie <= 0 or na < -1e-9:
                         continue
                     prijs = float(slot.get("sell_price", slot["price"]))
-                    waarde = energie * eta_ontlaad * (prijs - spread_helft)
+                    waarde = energie * eta_actie * (prijs - spread_helft)
                     factor = warmte_penalty_ontladen_factor
                 else:
                     energie = 0.0
@@ -1412,9 +1527,11 @@ def los_dp_op(
             eff_laad_w        = max_laad_w * derating
             if koude_laadlimieten[t]:
                 eff_laad_w = min(eff_laad_w, koud_laadvermogen_per_t[t][gekozen_vermogen_w])
-                actie_energie_accu_kwh = min(actie_energie_accu_kwh, eff_laad_w / 1000.0 * duur_h * eta_laad)
+            eta_actie = accu.eta_laad_bij(min(float(gekozen_vermogen_w), eff_laad_w))
+            if koude_laadlimieten[t]:
+                actie_energie_accu_kwh = min(actie_energie_accu_kwh, eff_laad_w / 1000.0 * duur_h * eta_actie)
             energie_naar_accu = max(0.0, min(actie_energie_accu_kwh, max_kwh - soc_kwh))
-            energie_van_net   = energie_naar_accu / eta_laad if eta_laad > 0 else 0.0
+            energie_van_net   = energie_naar_accu / eta_actie if eta_actie > 0 else 0.0
             winst             = -energie_van_net * inkoop_prijs
             verwacht_vermogen_w = energie_van_net / duur_h * 1000.0 if duur_h > 0 else 0.0
             vermogen_w = gekozen_vermogen_w
@@ -1427,15 +1544,16 @@ def los_dp_op(
             actie             = "laden"
 
         elif actie_code == -1:  # Ontladen
+            eta_actie = accu.eta_ontlaad_bij(gekozen_vermogen_w)
             if volledige_slots or gekozen_vermogen_w == ontlaad_vermogensstappen[-1]:
                 # De werkelijke SoC kan tussen gridpunten liggen. Bereken de
                 # maximale actie opnieuw vanaf die SoC, begrensd door de voorraad.
                 actie_energie_accu_kwh = (
-                    gekozen_vermogen_w / 1000.0 * duur_h / eta_ontlaad
-                    if eta_ontlaad > 0 else 0.0
+                    gekozen_vermogen_w / 1000.0 * duur_h / eta_actie
+                    if eta_actie > 0 else 0.0
                 )
             energie_uit_accu  = max(0.0, min(actie_energie_accu_kwh, soc_kwh))
-            energie_naar_net  = energie_uit_accu * eta_ontlaad
+            energie_naar_net  = energie_uit_accu * eta_actie
             winst             = energie_naar_net * verkoop_prijs
             verwacht_vermogen_w = energie_naar_net / duur_h * 1000.0 if duur_h > 0 else 0.0
             vermogen_w        = gekozen_vermogen_w

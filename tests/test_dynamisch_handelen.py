@@ -1716,3 +1716,61 @@ def test_volledig_actief_slot_behoudt_opdracht_in_plaats_van_restdoel():
     voor = dict(slot)
     app._corrigeer_actief_slot_vermogen([slot], object(), 10, 100)
     assert slot == voor
+
+
+class TestRendementPerVermogenConfig:
+    def _accu(self, args):
+        tijd = "2026-12-01T22:00:00+01:00"
+        app = _maak_app(history={
+            "sensor.zendure_2400_ac_indicatie_beschikbare_energie": [_history_item("1.0", tijd)],
+            "sensor.zendure_2400_ac_indicatie_benodigde_energie": [_history_item("1.0", tijd)],
+            "sensor.zendure_2400_ac_efficientie_import_24u_gemiddelde": [_history_item("93.7", tijd)],
+            "sensor.zendure_2400_ac_efficientie_export_24u_gemiddelde": [_history_item("94.5", tijd)],
+        })
+        app.args = args
+        accu, _, _, bronnen = app._haal_accustatus(datetime.fromisoformat(tijd))
+        return accu, bronnen
+
+    def test_standaard_gebruikt_gemeten_vast_verlies_per_unit(self):
+        accu, bronnen = self._accu({})
+        assert accu.vast_verlies_laden_w == 14.0
+        assert accu.vast_verlies_ontladen_w == 14.0
+        assert accu.unit_max_laad_w == 1000.0
+        assert accu.unit_max_ontlaad_w == 800.0
+        assert accu.aantal_units == 3
+        assert accu.eta_ontlaad_bij(800) == pytest.approx(0.945)
+        assert accu.eta_ontlaad_bij(100) < 0.90
+        assert bronnen["rendement_per_vermogen"] == "vast_verlies_per_unit"
+
+    def test_nul_vast_verlies_valt_terug_op_constant_rendement(self):
+        accu, bronnen = self._accu({
+            "rendement_vast_verlies_laden_w": 0,
+            "rendement_vast_verlies_ontladen_w": 0,
+        })
+        assert accu.eta_laad_bij(100) == pytest.approx(0.937)
+        assert accu.eta_ontlaad_bij(100) == pytest.approx(0.945)
+        assert bronnen["rendement_per_vermogen"] == "constant"
+
+    def test_eigen_waarden_uit_apps_yaml(self):
+        accu, _ = self._accu({
+            "rendement_vast_verlies_laden_w": "12.5",
+            "rendement_vast_verlies_ontladen_w": 16,
+            "rendement_unit_max_laad_w": 800,
+            "rendement_unit_max_ontlaad_w": 600,
+            "rendement_aantal_units": 2,
+        })
+        assert accu.vast_verlies_laden_w == 12.5
+        assert accu.vast_verlies_ontladen_w == 16.0
+        assert accu.unit_max_laad_w == 800.0
+        assert accu.unit_max_ontlaad_w == 600.0
+        assert accu.aantal_units == 2
+
+    def test_ongeldige_waarden_vallen_terug_op_standaard(self):
+        accu, _ = self._accu({
+            "rendement_vast_verlies_laden_w": "onzin",
+            "rendement_vast_verlies_ontladen_w": -3,
+            "rendement_aantal_units": 0,
+        })
+        assert accu.vast_verlies_laden_w == 14.0
+        assert accu.vast_verlies_ontladen_w == 14.0
+        assert accu.aantal_units == 3

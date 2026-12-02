@@ -1692,3 +1692,214 @@ class TestTerminaleRestwaarde:
         assert schema[0]["terminale_restwaarde_basis_uren"] == 0.25
         assert schema[0]["terminale_restwaarde_eur_per_dc_kwh"] == pytest.approx(0.405)
         assert schema[0]["terminale_restwaarde_eur"] == pytest.approx(0.486)
+
+
+# ── RENDEMENT PER VERMOGEN ────────────────────────────────────────────────────
+#
+# Meting 1 december 2026 (één SolarFlow 800 Plus, ±18 °C, SoC 11–14 %): per
+# actieve omvormer gaat bij omzetten een vrijwel vast vermogen van ±14 W
+# verloren. Bij 10 W ontladen kwam 9 W AC uit 22,75 W packvermogen; bij 50 W
+# was het ±70 % per richting. Bij hoog vermogen moet de strategie gelijk blijven.
+
+from strategie_dp import actieve_units, rendement_bij_vermogen  # noqa: E402
+
+
+def maak_accu_met_vast_verlies(vast_verlies_w: float = 14.0, **kwargs) -> Accustatus:
+    accu = maak_accu(**kwargs)
+    accu.vast_verlies_laden_w = vast_verlies_w
+    accu.vast_verlies_ontladen_w = vast_verlies_w
+    accu.unit_max_laad_w = 1000.0
+    accu.unit_max_ontlaad_w = 800.0
+    accu.aantal_units = 3
+    return accu
+
+
+def markeer_als_prognose(slots: list[dict]) -> list[dict]:
+    """Prognoseprijzen geven geen terminale restwaarde; zo telt alleen handel."""
+    for slot in slots:
+        slot["prijs_is_forecast"] = True
+    return slots
+
+
+class TestActieveUnits:
+    """De proxy kiest bij een vaste opdracht het kleinste aantal units dat volstaat."""
+
+    @pytest.mark.parametrize("vermogen_w, verwacht", [
+        (100, 1), (800, 1), (804, 1), (805, 2), (1600, 2), (1700, 3), (2400, 3), (5000, 3),
+    ])
+    def test_ontladen_met_800w_per_unit(self, vermogen_w, verwacht):
+        assert actieve_units(vermogen_w, 800.0, 3) == verwacht
+
+    @pytest.mark.parametrize("vermogen_w, verwacht", [
+        (250, 1), (1000, 1), (1004, 1), (1005, 2), (2000, 2), (3000, 3),
+    ])
+    def test_laden_met_1000w_per_unit(self, vermogen_w, verwacht):
+        assert actieve_units(vermogen_w, 1000.0, 3) == verwacht
+
+    def test_geen_vermogen_geen_units(self):
+        assert actieve_units(0, 800.0, 3) == 0
+
+
+class TestRendementBijVermogen:
+    def test_zonder_vast_verlies_blijft_het_oude_constante_rendement(self):
+        for vermogen_w in (10, 100, 800, 2400):
+            assert rendement_bij_vermogen("ontladen", vermogen_w, 0.945, 0.0, 800.0, 3) == 0.945
+            assert rendement_bij_vermogen("laden", vermogen_w, 0.937, 0.0, 1000.0, 3) == 0.937
+
+    def test_bij_vol_vermogen_per_unit_gelijk_aan_gemeten_24u_rendement(self):
+        assert rendement_bij_vermogen("ontladen", 800, 0.945, 14.0, 800.0, 3) == pytest.approx(0.945)
+        assert rendement_bij_vermogen("ontladen", 2400, 0.945, 14.0, 800.0, 3) == pytest.approx(0.945)
+        assert rendement_bij_vermogen("laden", 1000, 0.937, 14.0, 1000.0, 3) == pytest.approx(0.937)
+        assert rendement_bij_vermogen("laden", 3000, 0.937, 14.0, 1000.0, 3) == pytest.approx(0.937)
+
+    @pytest.mark.parametrize("richting, eta, unit_max", [
+        ("laden", 0.937, 1000.0), ("ontladen", 0.945, 800.0),
+    ])
+    def test_rendement_stijgt_met_vermogen_binnen_een_unit(self, richting, eta, unit_max):
+        vermogens = range(10, int(unit_max) + 1, 10)
+        rendementen = [rendement_bij_vermogen(richting, p, eta, 14.0, unit_max, 3) for p in vermogens]
+        assert all(b >= a for a, b in zip(rendementen, rendementen[1:]))
+        assert all(0.0 < r <= eta + 1e-12 for r in rendementen)
+
+    def test_laag_vermogen_kost_veel_meer_dan_vol_vermogen(self):
+        # Gemeten: ±70 % per richting bij 50 W, 85–90 % rond 100 W.
+        ontladen_50 = rendement_bij_vermogen("ontladen", 50, 0.945, 14.0, 800.0, 3)
+        laden_50 = rendement_bij_vermogen("laden", 50, 0.937, 14.0, 1000.0, 3)
+        assert 0.60 <= ontladen_50 <= 0.85
+        assert 0.60 <= laden_50 <= 0.85
+        ontladen_100 = rendement_bij_vermogen("ontladen", 100, 0.945, 14.0, 800.0, 3)
+        assert ontladen_100 <= 0.945 - 0.08
+
+    def test_ontladen_bij_10w_past_bij_de_meting(self):
+        # 9 W AC uit 22,75 W packvermogen ≈ 40 %.
+        assert rendement_bij_vermogen("ontladen", 10, 0.945, 14.0, 800.0, 3) == pytest.approx(0.40, abs=0.05)
+
+    def test_buiten_het_meetbereik_wordt_begrensd(self):
+        onder = rendement_bij_vermogen("ontladen", 1, 0.945, 14.0, 800.0, 3)
+        bij_10w = rendement_bij_vermogen("ontladen", 10, 0.945, 14.0, 800.0, 3)
+        assert onder == pytest.approx(bij_10w)
+        laden_onder = rendement_bij_vermogen("laden", 1, 0.937, 14.0, 1000.0, 3)
+        assert 0.0 < laden_onder <= rendement_bij_vermogen("laden", 10, 0.937, 14.0, 1000.0, 3)
+        # Boven het maximum van alle units geen extrapolatie boven het gemeten rendement.
+        assert rendement_bij_vermogen("ontladen", 5000, 0.945, 14.0, 800.0, 3) <= 0.945 + 1e-12
+
+    def test_extra_unit_kost_een_extra_vast_verlies(self):
+        # 800 W op één unit, 900 W verdeeld over twee units van 450 W.
+        een_unit = rendement_bij_vermogen("ontladen", 800, 0.945, 14.0, 800.0, 3)
+        twee_units = rendement_bij_vermogen("ontladen", 900, 0.945, 14.0, 800.0, 3)
+        assert twee_units < een_unit
+
+    def test_accustatus_gebruikt_eigen_curve(self):
+        accu = maak_accu_met_vast_verlies(eta=0.945)
+        assert accu.eta_ontlaad_bij(800) == pytest.approx(0.945)
+        assert accu.eta_ontlaad_bij(100) < 0.90
+        oud = maak_accu(eta=0.945)
+        assert oud.eta_ontlaad_bij(100) == 0.945
+        assert oud.eta_laad_bij(100) == 0.945
+
+
+class TestStrategieMetRendementPerVermogen:
+    @pytest.mark.parametrize("volledige_slots", [True, False])
+    def test_marginale_handel_op_laag_vermogen_vervalt(self, volledige_slots):
+        # Alleen 100 W mogelijk. Prijsverhouding 0,20/0,25 = 0,80: winstgevend bij
+        # het nominale retourrendement (±0,90), verlieslatend bij ±0,70 op 100 W.
+        slots = markeer_als_prognose(maak_slots([0.20] * 8 + [0.25] * 8))
+        kwargs = dict(
+            plateau_spreiding=False, volledige_slots=volledige_slots,
+            warmte_penalty_laden_factor=0, warmte_penalty_ontladen_factor=0,
+            hoge_soc_verblijf_penalty_factor=0, lage_soc_verblijf_penalty_factor=0,
+            standby_verbruik_w=0,
+        )
+        constant = los_dp_op(
+            slots, maak_accu(huidig_kwh=0.0, max_laad_w=100, max_ontlaad_w=100), **kwargs,
+        )
+        per_vermogen = los_dp_op(
+            slots,
+            maak_accu_met_vast_verlies(huidig_kwh=0.0, max_laad_w=100, max_ontlaad_w=100),
+            **kwargs,
+        )
+        assert "ontladen" in acties(constant)
+        assert totale_winst(constant) > 0
+        assert set(acties(per_vermogen)) == {"rust"}
+
+    def test_hoog_vermogen_blijft_binnen_tolerantie_gelijk(self):
+        slots = maak_slots([0.10] * 4 + [0.40] * 4)
+        kwargs = dict(plateau_spreiding=False, volledige_slots=True)
+        constant = los_dp_op(slots, maak_accu(huidig_kwh=0.0, eta=0.945), **kwargs)
+        per_vermogen = los_dp_op(
+            slots, maak_accu_met_vast_verlies(huidig_kwh=0.0, eta=0.945), **kwargs,
+        )
+        # Gelijkwaardige slots mogen van plek wisselen; dezelfde acties en vermogens blijven.
+        def handelingen(schema):
+            return sorted((s["actie"], s["vermogen_w"]) for s in schema)
+        assert handelingen(per_vermogen) == handelingen(constant)
+        assert totale_winst(per_vermogen) == pytest.approx(totale_winst(constant), rel=0.02)
+
+    def test_ontladen_verbruikt_meer_accu_energie_bij_laag_vermogen(self):
+        slots = markeer_als_prognose(maak_slots([0.50]))
+        kwargs = dict(
+            plateau_spreiding=False, volledige_slots=True, standby_verbruik_w=0,
+            warmte_penalty_ontladen_factor=0,
+        )
+        accu = maak_accu_met_vast_verlies(huidig_kwh=1.0, eta=0.945, max_laad_w=0, max_ontlaad_w=100)
+        schema = los_dp_op(slots, accu, **kwargs)
+        slot = schema[0]
+        assert slot["actie"] == "ontladen"
+        assert slot["vermogen_w"] == 100
+        # Opbrengst telt de AC-energie: 0,1 kWh × €0,50.
+        assert slot["winst_eur"] == pytest.approx(0.05, abs=1e-4)
+        accu_energie = slot["soc_voor_kwh"] - slot["soc_na_kwh"]
+        assert accu_energie == pytest.approx(0.1 / accu.eta_ontlaad_bij(100), abs=1e-3)
+        assert accu_energie > 0.1 / 0.945 + 0.01
+
+    def test_laden_kost_meer_netstroom_per_opgeslagen_kwh_bij_laag_vermogen(self):
+        slots = markeer_als_prognose(maak_slots([-0.10]))
+        kwargs = dict(
+            plateau_spreiding=False, volledige_slots=True, standby_verbruik_w=0,
+            warmte_penalty_laden_factor=0,
+        )
+        accu = maak_accu_met_vast_verlies(huidig_kwh=0.0, eta=0.937, max_laad_w=100, max_ontlaad_w=0)
+        slot = los_dp_op(slots, accu, **kwargs)[0]
+        assert slot["actie"] == "laden"
+        assert slot["winst_eur"] == pytest.approx(0.01, abs=1e-4)
+        opgeslagen = slot["soc_na_kwh"] - slot["soc_voor_kwh"]
+        assert opgeslagen == pytest.approx(0.1 * accu.eta_laad_bij(100), abs=1e-3)
+        assert opgeslagen < 0.1 * 0.937 - 0.01
+
+    def test_druppelontladen_wordt_vermeden_als_hoger_vermogen_kan(self):
+        # 0,6 kWh voorraad en zestien gelijke dure kwartieren. Met constant
+        # rendement maakt het vermogen voor de opbrengst niet uit en spreidt de
+        # warmte-penalty de ontlading over 100 W. Met vast verlies per unit levert
+        # dezelfde voorraad op hoger vermogen meer AC-energie.
+        slots = markeer_als_prognose(maak_slots([0.30] * 16, duur_h=0.25))
+        kwargs = dict(plateau_spreiding=False, volledige_slots=True)
+        constant = los_dp_op(
+            slots, maak_accu(huidig_kwh=0.6, eta=0.945, max_laad_w=0), **kwargs,
+        )
+        per_vermogen = los_dp_op(
+            slots,
+            maak_accu_met_vast_verlies(huidig_kwh=0.6, eta=0.945, max_laad_w=0),
+            **kwargs,
+        )
+        constant_vermogens = [s["vermogen_w"] for s in constant if s["actie"] == "ontladen"]
+        nieuwe_vermogens = [s["vermogen_w"] for s in per_vermogen if s["actie"] == "ontladen"]
+        assert constant_vermogens.count(100) >= 4
+        assert nieuwe_vermogens
+        assert min(nieuwe_vermogens) > 100
+        assert totale_winst(per_vermogen) >= 0.98 * totale_winst(constant)
+
+
+class TestRendementOverzicht:
+    def test_overzicht_toont_parameters_en_curve_voor_het_dashboard(self):
+        from strategie_dp import rendement_overzicht
+
+        accu = maak_accu_met_vast_verlies(eta=0.945)
+        overzicht = rendement_overzicht(accu)
+        assert overzicht["vast_verlies_laden_w"] == 14.0
+        assert overzicht["vast_verlies_ontladen_w"] == 14.0
+        assert overzicht["unit_max_laad_w"] == 1000.0
+        assert overzicht["unit_max_ontlaad_w"] == 800.0
+        assert overzicht["aantal_units"] == 3
+        assert overzicht["ontladen_pct"]["800"] == pytest.approx(94.5)
+        assert overzicht["ontladen_pct"]["100"] < overzicht["ontladen_pct"]["800"]
+        assert overzicht["laden_pct"]["100"] < overzicht["laden_pct"]["1000"]

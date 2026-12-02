@@ -46,6 +46,17 @@ def test_project_only_remaining_minutes_from_current_measurement():
     assert projecteer_energie(accu,dict(actie='ontladen',vermogen_w=600),now,volgende_kwartiergrens(now),15.5)==pytest.approx(1-.6*(4/60)/.95-.0155*(4/60))
     assert accu.huidig_kwh==1
 
+def test_projectie_gebruikt_rendement_bij_het_lopende_vermogen():
+    now=datetime(2026,11,1,19,56,tzinfo=TZ)
+    grens=volgende_kwartiergrens(now)
+    accu=Accustatus(1,5,.9,.95,3000,2400,vast_verlies_laden_w=14,vast_verlies_ontladen_w=14)
+    ontladen=projecteer_energie(accu,dict(actie='ontladen',vermogen_w=100),now,grens,0)
+    assert ontladen==pytest.approx(1-.1*(4/60)/accu.eta_ontlaad_bij(100))
+    assert ontladen<1-.1*(4/60)/.95
+    laden=projecteer_energie(accu,dict(actie='laden',vermogen_w=100),now,grens,0)
+    assert laden==pytest.approx(1+.1*(4/60)*accu.eta_laad_bij(100))
+    assert laden<1+.1*(4/60)*.9
+
 def day_fixture(date):
     begin=datetime.fromisoformat(date).replace(tzinfo=TZ)
     after=begin+timedelta(days=2)

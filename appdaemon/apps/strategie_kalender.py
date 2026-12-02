@@ -51,9 +51,9 @@ def projecteer_energie(accu, slot: dict, nu: datetime, ingang: datetime, standby
     power = max(0.0, float(slot.get("verwacht_vermogen_w", slot.get("vermogen_w", 0)) or 0))
     action = slot.get("actie", "rust")
     if action == "laden":
-        result = accu.huidig_kwh + power / 1000 * uren * accu.eta_laad
+        result = accu.huidig_kwh + power / 1000 * uren * accu.eta_laad_bij(power)
     elif action == "ontladen":
-        result = accu.huidig_kwh - power / 1000 * uren / accu.eta_ontlaad - standby_w / 1000 * uren
+        result = accu.huidig_kwh - power / 1000 * uren / accu.eta_ontlaad_bij(power) - standby_w / 1000 * uren
     else:
         result = accu.huidig_kwh - standby_w / 1000 * uren
     return min(accu.max_kwh, max(0.0, result))
