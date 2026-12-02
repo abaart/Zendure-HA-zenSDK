@@ -2,15 +2,22 @@ dynamisch_handelen:
   module: dynamisch_handelen
   class: DynamischHandelen
   plateau_spreiding: false
+  default_buitentemperatuur_sensor: sensor.buienradar_temperature
   kwartier_db_path: /share/zendure_kwartieren.sqlite
 
 zendure_kwartieradministratie:
   module: kwartieradministratie
   class: ZendureKwartieradministratie
-  price_entity: sensor.zonneplan_current_quarter_hourly_electricity_tariff
+  price_entity: sensor.mega_stroom_afnameprijs
   legacy_price_entity: sensor.zonneplan_current_electricity_tariff
   import_entity: sensor.zendure_2400_ac_energie_import
   export_entity: sensor.zendure_2400_ac_energie_export
+  p1_afname:
+  - sensor.dsmr_reading_electricity_delivered_1
+  - sensor.dsmr_reading_electricity_delivered_2
+  p1_teruglevering:
+  - sensor.dsmr_reading_electricity_returned_1
+  - sensor.dsmr_reading_electricity_returned_2
   recorder_db_path: /homeassistant/home-assistant_v2.db
   ledger_db_path: /share/zendure_kwartieren.sqlite
   status_entity: sensor.zendure_2400_ac_kwartieradministratie

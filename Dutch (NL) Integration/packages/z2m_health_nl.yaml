@@ -1,3 +1,14 @@
+command_line:
+- binary_sensor:
+    name: Zigbee Sonoff USB
+    unique_id: z2m_sonoff_usb
+    device_class: connectivity
+    command: >-
+      if test -c /dev/serial/by-id/usb-Silicon_Labs_Sonoff_Zigbee_3.0_USB_Dongle_Plus_0001-if00-port0;
+      then echo ON; else echo OFF; fi
+    payload_on: 'ON'
+    payload_off: 'OFF'
+    scan_interval: 60
 input_boolean:
   z2m_health_alert_actief:
     name: Zigbee health alert actief
@@ -14,6 +25,7 @@ template:
     state: '{{ not is_state(''binary_sensor.zigbee2mqtt_bridge_connection_state'', ''on'') or not is_state(''binary_sensor.zigbee_coordinator_antwoord'',
       ''on'') }}'
     attributes:
+      sonoff_usb: '{{ states("binary_sensor.zigbee_sonoff_usb") }}'
       bridge: '{{ states("binary_sensor.zigbee2mqtt_bridge_connection_state") }}'
       coordinator_antwoord: '{{ states("binary_sensor.zigbee_coordinator_antwoord") }}'
 automation:
@@ -39,7 +51,7 @@ automation:
       - action: persistent_notification.create
         data:
           message: 'Zigbee2MQTT, de coordinator of MQTT reageert niet. Controleer na een NAS-reboot de Sonoff USB-koppeling
-            in Synology VMM. Bridge: {{ states("binary_sensor.zigbee2mqtt_bridge_connection_state") }}; health-antwoord:
+            in Synology VMM. Sonoff USB: {{ states("binary_sensor.zigbee_sonoff_usb") }}. Bridge: {{ states("binary_sensor.zigbee2mqtt_bridge_connection_state") }}; health-antwoord:
             {{ states("binary_sensor.zigbee_coordinator_antwoord") }}.'
           notification_id: z2m_health
           title: 'Zigbee: verbinding controleren'
@@ -49,7 +61,7 @@ automation:
           data:
             tag: z2m_health
           message: 'Zigbee2MQTT, de coordinator of MQTT reageert niet. Controleer na een NAS-reboot de Sonoff USB-koppeling
-            in Synology VMM. Bridge: {{ states("binary_sensor.zigbee2mqtt_bridge_connection_state") }}; health-antwoord:
+            in Synology VMM. Sonoff USB: {{ states("binary_sensor.zigbee_sonoff_usb") }}. Bridge: {{ states("binary_sensor.zigbee2mqtt_bridge_connection_state") }}; health-antwoord:
             {{ states("binary_sensor.zigbee_coordinator_antwoord") }}.'
           title: 'Zigbee: verbinding controleren'
       - action: input_boolean.turn_on

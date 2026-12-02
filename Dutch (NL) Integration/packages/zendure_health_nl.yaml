@@ -29,7 +29,7 @@ template:
       \ + timedelta(days=1)).date() %}\n{% set prijzen = state_attr(bron, 'raw_tomorrow') or [] %}\n{% set geldig\
       \ = namespace(aantal=0) %}\n{% for prijs in prijzen %}\n  {% set start = as_datetime(prijs.get('start'), none)\
       \ %}\n  {% if start is not none and as_local(start).date() == morgen %}\n    {% set geldig.aantal = geldig.aantal\
-      \ + 1 %}\n  {% endif %}\n{% endfor %}\n{% if now().hour >= 15 and (not state_attr(bron, 'tomorrow_valid')\
+      \ + 1 %}\n  {% endif %}\n{% endfor %}\n{% if now().hour >= 15 and (state_attr(bron, 'tomorrow_valid') is sameas false\
       \ or geldig.aantal == 0) %}\n  {% set ns.problemen = ns.problemen + ['Nord Pool-prijzen voor morgen ontbreken\
       \ na 15:00'] %}\n{% endif %}\n{% if states('sensor.memory_free') | float(99999) < 300 %}\n  {% set ns.problemen\
       \ = ns.problemen + ['Minder dan 300 MiB vrij RAM'] %}\n{% endif %}\n{% if states('sensor.memory_free') in\
@@ -49,8 +49,8 @@ template:
         \ + timedelta(days=1)).date() %}\n{% set prijzen = state_attr(bron, 'raw_tomorrow') or [] %}\n{% set geldig\
         \ = namespace(aantal=0) %}\n{% for prijs in prijzen %}\n  {% set start = as_datetime(prijs.get('start'),\
         \ none) %}\n  {% if start is not none and as_local(start).date() == morgen %}\n    {% set geldig.aantal\
-        \ = geldig.aantal + 1 %}\n  {% endif %}\n{% endfor %}\n{% if now().hour >= 15 and (not state_attr(bron,\
-        \ 'tomorrow_valid') or geldig.aantal == 0) %}\n  {% set ns.problemen = ns.problemen + ['Nord Pool-prijzen\
+        \ = geldig.aantal + 1 %}\n  {% endif %}\n{% endfor %}\n{% if now().hour >= 15 and (state_attr(bron,\
+        \ 'tomorrow_valid') is sameas false or geldig.aantal == 0) %}\n  {% set ns.problemen = ns.problemen + ['Nord Pool-prijzen\
         \ voor morgen ontbreken na 15:00'] %}\n{% endif %}\n{% if states('sensor.memory_free') | float(99999) <\
         \ 300 %}\n  {% set ns.problemen = ns.problemen + ['Minder dan 300 MiB vrij RAM'] %}\n{% endif %}\n{% if\
         \ states('sensor.memory_free') in ['unknown', 'unavailable'] %}\n  {% set ns.problemen = ns.problemen +\
