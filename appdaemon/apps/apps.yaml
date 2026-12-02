@@ -33,3 +33,23 @@ zendure_kwartieradministratie:
   backfill_days: 10
   dashboard_days: 90
   settlement_delay_seconds: 90
+
+quooker_mqtt_logger:
+  module: quooker_mqtt_logger
+  class: QuookerMqttLogger
+  # Elk z2m-bericht van de Quooker-stekker als één regel met U, I, P en E op
+  # één tijdstempel naar VictoriaMetrics (metrics z2m_quooker_*, db=z2m_logger).
+  topic: "zigbee2mqtt/Quooker powermeter"
+  mqtt_namespace: mqtt
+  measurement: z2m_quooker
+  device_tag: quooker_powermeter
+  vm_url: http://a0d7b954-victoriametrics:8428
+  vm_gebruiker: victoriametrics
+  vm_db: z2m_logger
+  # Wachtwoord wordt gelezen uit de HA-secrets, niet uit deze repo.
+  vm_secrets_pad: /homeassistant/secrets.yaml
+  vm_wachtwoord_secret: victoriametrics_push_password
+  flush_interval_s: 5
+  max_regels: 100000
+  gat_drempel_s: 30
+  opslag_map: /share/quooker_mqtt_logger

@@ -10,6 +10,7 @@ RESTART_APPDAEMON=1
 APPDAEMON_APP_NAMES=(
   "dynamisch_handelen"
   "zendure_kwartieradministratie"
+  "quooker_mqtt_logger"
 )
 
 usage() {
@@ -192,6 +193,7 @@ sync_file "appdaemon/apps/strategie_kalender.py" "appdaemon/apps/strategie_kalen
 sync_file "appdaemon/apps/dynamisch_handelen.py" "appdaemon/apps/dynamisch_handelen.py"
 sync_file "appdaemon/apps/strategie_dp.py" "appdaemon/apps/strategie_dp.py"
 sync_file "appdaemon/apps/kwartieradministratie.py" "appdaemon/apps/kwartieradministratie.py"
+sync_file "appdaemon/apps/quooker_mqtt_logger.py" "appdaemon/apps/quooker_mqtt_logger.py"
 sync_file "Dutch (NL) Integration/packages/zendure_gielz1986_nl.yaml" "packages/zendure_gielz1986_nl.yaml"
 sync_file "Dutch (NL) Integration/packages/zendure_local_nl.yaml" "packages/zendure_local_nl.yaml"
 sync_file "Dutch (NL) Integration/packages/zendure_kwartieradministratie_nl.yaml" "packages/zendure_kwartieradministratie_nl.yaml"
